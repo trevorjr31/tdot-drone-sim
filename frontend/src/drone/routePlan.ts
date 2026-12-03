@@ -15,12 +15,15 @@ export const ROUTE_HEIGHT_TOLERANCE_M = 2
 export const ROUTE_MAX_STOPS = 8
 
 /**
- * Timing for the estimate, measured flying routes in the sim: a leg averages 80% of the
- * cruise speed including speeding up and slowing down (4 m/s at PX4's default 5), plus
- * ~5 s to settle within reach of the stop before the next leg. Climbs, descents, take-offs
- * and landings run at the sim config's speeds.
+ * Timing for the estimate, measured flying routes in the sim: a leg to a stop averages 80%
+ * of the cruise speed including speeding up and slowing down (4 m/s at PX4's default 5),
+ * plus ~5 s to settle within reach of the stop before the next leg. Legs through turning
+ * points (detours, circles) don't stop, but PX4 slows for each turn: about 60% of the
+ * cruise speed round a circle. Climbs, descents, take-offs and landings run at the sim
+ * config's speeds.
  */
 const LEG_SPEED_OF_CRUISE = 0.8
+const THROUGH_SPEED_OF_CRUISE = 0.6
 const ARRIVE_S = 5
 /** Arming and spinning up before a take-off, seconds (on the ground, armed). */
 const TAKEOFF_START_S = 2
@@ -34,60 +37,36 @@ export type RouteStart = { lat: number; lon: number; relAltM: number; inAir: boo
 /** After the last stop: stay hovering there, land there, or fly home (as the Return button does). */
 export type RouteEnding = 'hover' | 'land' | 'return'
 
-/**
- * Circles (PX4's Orbit, asked for the cruise speed) go round at about this share of it:
- * measured in the sim, 3.5 m/s asked for 5, 2.6 asked for 3.5.
- */
-const ORBIT_SPEED_OF_CRUISE = 0.7
-
 export type RouteStep =
   /** Take off from the ground to this height. */
   | { kind: 'takeoff'; altM: number }
   /** Climb or descend on the spot (at the start, or over the stop just reached). */
   | { kind: 'vertical'; altM: number; lat: number; lon: number; atStart: boolean }
-  /** Fly to stop `stop`, at the current height. */
-  | { kind: 'fly'; stop: number; dest: FlyToTarget; altM: number }
+  /** Fly to stop `stop`, at the current height; through it without stopping if it's a turning point (detour, circle). */
+  | { kind: 'fly'; stop: number; dest: FlyToTarget; altM: number; through: boolean }
   /** Land where it is (the end of a return home, or a route that ends by landing). */
   | { kind: 'land'; lat: number; lon: number }
   /** Hover where it is for a while (at stop `stop`). */
   | { kind: 'hover'; seconds: number; lat: number; lon: number; altM: number; stop: number }
-  /**
-   * Circle round a centre (PX4's Orbit), starting and ending at the entry stop, at a height
-   * clear of every leg of the circle. `points` is the circle as checked (for drawing);
-   * `stop` is its last point in the stops.
-   */
-  | {
-      kind: 'orbit'
-      lat: number
-      lon: number
-      radiusM: number
-      laps: number
-      clockwise: boolean
-      altM: number
-      points: FlyToTarget[]
-      stop: number
-    }
 
 /**
  * Crossing height for each leg. The first leg never descends from the current height
  * before it sets off; later legs fly at the chosen height or higher, as the buildings need.
  * `legMinSafeM[i]` is the lowest safe height for leg i (from the route check, 0 if unknown).
+ * A circle goes round at one height, the one that clears all its legs (`stops`, when
+ * given, says which legs go to circle points).
  */
-export function legCrossings(start: RouteStart, legMinSafeM: number[], altM: number): number[] {
-  return legMinSafeM.map((safe, i) => Math.max(altM, safe, i === 0 && start.inAir ? start.relAltM : 0))
-}
-
-/**
- * The circle starting at stop `i` (its entry, with `orbit`): the index of its last point,
- * or -1 if it can't be flown as an orbit (a detour point was added between its points).
- */
-function orbitEnd(stops: FlyToTarget[], i: number): number {
-  if (!stops[i].orbit) return -1
-  let j = i + 1
-  while (j < stops.length && stops[j].circle) j++
-  // Anything else hidden right after (a detour's turning point) means the circle bent: fly the points.
-  if (j < stops.length && stops[j].via) return -1
-  return j - 1 > i ? j - 1 : -1
+export function legCrossings(start: RouteStart, legMinSafeM: number[], altM: number, stops?: FlyToTarget[]): number[] {
+  const cross = legMinSafeM.map((safe, i) => Math.max(altM, safe, i === 0 && start.inAir ? start.relAltM : 0))
+  for (let i = 0; stops && i < cross.length; i++) {
+    if (!stops[i]?.circle) continue
+    let j = i
+    while (j + 1 < cross.length && stops[j + 1]?.circle) j++
+    const h = Math.max(...cross.slice(i, j + 1))
+    cross.fill(h, i, j + 1)
+    i = j
+  }
+  return cross
 }
 
 /** The steps the autopilot flies, in order. */
@@ -98,7 +77,7 @@ export function routeSteps(
   altM: number,
   ending: RouteEnding = 'hover',
 ): RouteStep[] {
-  const cross = legCrossings(start, legMinSafeM, altM)
+  const cross = legCrossings(start, legMinSafeM, altM, stops)
   const steps: RouteStep[] = []
   let height = start.inAir ? start.relAltM : 0
   let at = { lat: start.lat, lon: start.lon }
@@ -110,20 +89,9 @@ export function routeSteps(
   for (let i = 0; i < stops.length; i++) {
     const dest = stops[i]
     climbTo(cross[i], i)
-    steps.push({ kind: 'fly', stop: i, dest, altM: cross[i] })
+    steps.push({ kind: 'fly', stop: i, dest, altM: cross[i], through: !!dest.via })
     at = dest
     if (dest.hoverS) steps.push({ kind: 'hover', seconds: dest.hoverS, lat: dest.lat, lon: dest.lon, altM: height, stop: i })
-    // A circle: one orbit at the height that clears all its legs, instead of point to point.
-    const end = orbitEnd(stops, i)
-    if (end > i && dest.orbit) {
-      const h = Math.max(...cross.slice(i + 1, end + 1))
-      climbTo(h, i + 1)
-      steps.push({ kind: 'orbit', ...dest.orbit, altM: h, points: stops.slice(i + 1, end + 1), stop: end })
-      at = stops[end]
-      const after = stops[end].hoverS
-      if (after) steps.push({ kind: 'hover', seconds: after, lat: at.lat, lon: at.lon, altM: height, stop: end })
-      i = end
-    }
   }
   if (!stops.length) return steps
   if (ending === 'land') steps.push({ kind: 'land', lat: at.lat, lon: at.lon })
@@ -164,6 +132,62 @@ export function missionPoints(start: LatLon, steps: RouteStep[]): { lat: number;
 
 type LatLon = { lat: number; lon: number }
 
+/**
+ * A route point for PX4's mission (the bridge's "flyRoute", sim/bridge/route.py): a
+ * height above home, flown through without stopping or not, a hover there, a take-off to
+ * it or a landing there.
+ */
+export type MissionItem = {
+  lat: number
+  lon: number
+  relAltM: number
+  through?: boolean
+  holdS?: number
+  action?: 'takeoff' | 'land'
+}
+
+/**
+ * The steps as PX4 mission points, with the step each point belongs to (PX4 reports the
+ * point it's flying to, which says where in the route it is). Every step is one point,
+ * except that in the air a route starts with a point at the drone, so PX4 doesn't refuse a
+ * first point far away; it belongs to the first step.
+ */
+export function missionItems(start: RouteStart, steps: RouteStep[]): { items: MissionItem[]; stepOf: number[] } {
+  const items: MissionItem[] = []
+  const stepOf: number[] = []
+  const add = (item: MissionItem, step: number) => {
+    items.push(item)
+    stepOf.push(step)
+  }
+  let height = start.inAir ? start.relAltM : 0
+  const first = steps[0]
+  if (start.inAir && first && first.kind !== 'vertical') add({ lat: start.lat, lon: start.lon, relAltM: height }, 0)
+  steps.forEach((step, i) => {
+    if (step.kind === 'takeoff') add({ lat: start.lat, lon: start.lon, relAltM: step.altM, action: 'takeoff' }, i)
+    else if (step.kind === 'vertical') add({ lat: step.atStart ? start.lat : step.lat, lon: step.atStart ? start.lon : step.lon, relAltM: step.altM }, i)
+    else if (step.kind === 'fly') add({ lat: step.dest.lat, lon: step.dest.lon, relAltM: step.altM, ...(step.through && { through: true }) }, i)
+    else if (step.kind === 'hover') add({ lat: step.lat, lon: step.lon, relAltM: step.altM, holdS: step.seconds }, i)
+    else add({ lat: step.lat, lon: step.lon, relAltM: height, action: 'land' }, i)
+    if ('altM' in step) height = step.altM
+  })
+  return { items, stepOf }
+}
+
+/**
+ * A route that ends by flying home: its steps, then `home` (the steps home from its last
+ * stop, flying `homePath`), as one list of steps and stops, the home steps' stops
+ * numbered after the route's. `returnFrom` is the first step home.
+ */
+export function withReturn(
+  steps: RouteStep[],
+  path: FlyToTarget[],
+  home: RouteStep[],
+  homePath: FlyToTarget[],
+): { steps: RouteStep[]; stops: FlyToTarget[]; returnFrom: number } {
+  const shifted = home.map((s) => ('stop' in s ? { ...s, stop: s.stop + path.length } : s))
+  return { steps: [...steps, ...shifted], stops: [...path, ...homePath], returnFrom: steps.length }
+}
+
 export type RouteEstimate = {
   /** Along the ground, metres. */
   distanceM: number
@@ -196,11 +220,11 @@ class Tally {
     if (dh > 0) this.add(dh / this.c.climbMs, true, this.c.climbMs, 0)
     else if (dh < 0) this.add(-dh / this.c.descendMs, true, -this.c.descendMs, 0)
   }
-  /** Fly `d` metres to a stop and settle there. */
-  leg(d: number) {
-    const speed = this.c.cruiseMs * LEG_SPEED_OF_CRUISE
+  /** Fly `d` metres to a stop and settle there, or through a turning point. */
+  leg(d: number, through = false) {
+    const speed = this.c.cruiseMs * (through ? THROUGH_SPEED_OF_CRUISE : LEG_SPEED_OF_CRUISE)
     this.add(d / speed, true, 0, speed)
-    this.add(ARRIVE_S, true, 0, 0)
+    if (!through) this.add(ARRIVE_S, true, 0, 0)
   }
 }
 
@@ -215,15 +239,10 @@ export function estimateRoute(start: RouteStart, steps: RouteStep[], config: Sim
     if (step.kind === 'fly') {
       const d = distanceM(at.lon, at.lat, step.dest.lon, step.dest.lat)
       distance += d
-      t.leg(d)
+      t.leg(d, step.through)
       at = step.dest
     } else if (step.kind === 'hover') {
       t.add(step.seconds, true, 0, 0)
-    } else if (step.kind === 'orbit') {
-      const d = 2 * Math.PI * step.radiusM * step.laps
-      distance += d
-      const speed = config.cruiseMs * ORBIT_SPEED_OF_CRUISE
-      t.add(d / speed + ARRIVE_S, true, 0, speed)
     } else if (step.kind === 'land') {
       // Descent speed down to 5 m, then the landing speed (as PX4 lands).
       const slow = Math.min(height, LAND_SLOW_ALT_M)
@@ -313,7 +332,6 @@ function stepPoints(step: RouteStep): PreviewPoint[] {
   if (step.kind === 'fly') return [{ lat: step.dest.lat, lon: step.dest.lon, relAltM: step.altM }]
   if (step.kind === 'land') return [{ lat: step.lat, lon: step.lon, relAltM: 0 }]
   if (step.kind === 'hover') return []
-  if (step.kind === 'orbit') return step.points.map((p) => ({ lat: p.lat, lon: p.lon, relAltM: step.altM }))
   if (step.kind === 'takeoff' || step.atStart) return [{ atDrone: true, relAltM: step.altM }]
   return [{ lat: step.lat, lon: step.lon, relAltM: step.altM }]
 }
@@ -347,9 +365,9 @@ export function planPreview(stops: FlyToTarget[], steps: RouteStep[]): RoutePrev
  * blue fly-to target): its later stops and path. Null once there's nothing left to show.
  */
 export function remainingPreview(stops: FlyToTarget[], steps: RouteStep[], current: number): RoutePreview | null {
-  const j = steps.findIndex((s, k) => k >= current && (s.kind === 'fly' || s.kind === 'orbit'))
+  const j = steps.findIndex((s, k) => k >= current && s.kind === 'fly')
   if (j < 0) return null
-  const heading = (steps[j] as Extract<RouteStep, { kind: 'fly' | 'orbit' }>).stop
+  const heading = (steps[j] as Extract<RouteStep, { kind: 'fly' }>).stop
   const path = steps.slice(j).flatMap(stepPoints)
   const markers = stops.flatMap((s, i) => (i > heading && !s.via ? [{ lat: s.lat, lon: s.lon, label: stopLabel(stops, i) }] : []))
   return markers.length || path.length > 1 ? { markers, path, fromDrone: false } : null
@@ -357,6 +375,6 @@ export function remainingPreview(stops: FlyToTarget[], steps: RouteStep[], curre
 
 /** The stop a step belongs to: the one it flies to, or (climbing, descending) the next one, else the last. */
 export function stepStop(steps: RouteStep[], i: number, stopCount: number): number {
-  const next = steps.find((s, k) => k >= i && (s.kind === 'fly' || s.kind === 'orbit' || s.kind === 'hover'))
+  const next = steps.find((s, k) => k >= i && (s.kind === 'fly' || s.kind === 'hover'))
   return next && 'stop' in next ? next.stop : stopCount - 1
 }

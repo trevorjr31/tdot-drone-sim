@@ -1,6 +1,6 @@
 # TDot Drone Sim
 
-A drone simulator over a photorealistic 3D Toronto: a React and CesiumJS app showing Google's 3D tiles, flying a PX4 autopilot (SITL, in Docker) through a Python MAVSDK bridge. Fly it with the keyboard, or plan multi-stop routes that go round buildings too tall to cross, with distance, time and battery estimates, using City of Toronto building data. Routes can also be described in words ("fly to the nearest hospital, circle it, then come home"): Claude turns the text into steps, and the app flies them. A geofence, a realistic battery and a building-aware Return home keep it safe.
+A drone simulator over a photorealistic 3D Toronto: a React and CesiumJS app showing Google's 3D tiles, flying a PX4 autopilot (SITL, in Docker) through a Python MAVSDK bridge. Fly it with the keyboard, or plan multi-stop routes that go round buildings too tall to cross, with distance, time and battery estimates, using City of Toronto building data. Routes are flown by PX4 itself as missions, so they carry on if the browser closes. They can also be described in words ("fly to the nearest hospital, circle it, then come home"): Claude turns the text into steps, and the app plans them. A geofence, a realistic battery and a building-aware Return home keep it safe.
 
 ![Plan a route over downtown Toronto: recent places in the search, the drone taking off](docs/screenshots/plan-a-route.png)
 
@@ -112,9 +112,9 @@ the line is too tall to clear under the ceiling, otherwise round the buildings i
 by the same shortest-path search as planned routes (see the frontend README), with each
 leg at the height that clears its buildings.
 
-- **The Return button**: the app plans that path and flies it on autopilot (back the way
-  the last route came if there's no other way round), then lands at home, or hovers there
-  if Settings → Simulation says so. Only if there's no way at all does it fall back to
+- **The Return button**: the app plans that path and PX4 flies it as a mission, like a
+  planned route (back the way the last route came if there's no other way round), then
+  lands at home, or hovers there if Settings → Simulation says so. Only if there's no way at all does it fall back to
   PX4's own Return, with a warning.
 - **PX4's own returns** (a geofence breach, low battery): PX4's Return normally flies
   straight home. While the app is open and the drone is flying, the app keeps the path
@@ -157,6 +157,23 @@ sim, a short route came within a few percent: it arrived with 67% (62% predicted
 flight home used 34% (33% predicted). To try the limits, set a short battery under
 Settings → Simulation.
 
+### Routes as PX4 missions
+
+A planned route (and the Return button's flight home) is uploaded to PX4 as one mission
+and PX4 flies all of it: the take-off, each leg at its height, the climbs and descents
+over the stops, hovers, circles and how it ends (hover there, land there, or the way home
+round tall buildings, then land). The app plans and checks the route, turns it into
+mission points (`flyRoute`) and then only follows PX4's progress (the status's `route`:
+which point it's flying to), so the route carries on if the browser closes, the computer
+sleeps or the link to the app drops. Stops are flown to and stopped at; detour and circle
+points are flown through without stopping (circles stay within ~1.5 m of their radius in
+the sim, at about 60% of the cruise speed); a hover is its own point with a hold time.
+**Pause** in the panel makes PX4 hold where it is, **Carry on** resumes, and **Take over
+controls** (or keyboard flying, or PX4 itself, e.g. a low-battery Return) stops the route.
+While a route is loaded, PX4's own Return follows it backwards (its legs are clear of the
+buildings); the usual return path replaces it once the route is over, and landing clears
+it. See [sim/bridge/route.py](sim/bridge/route.py).
+
 ### Routes in words (Claude)
 
 **Plan a route** has a **Describe your route** box (shown when the bridge has an API key)
@@ -169,13 +186,12 @@ OpenStreetMap place list from `npm run data`), works out the moves and circles, 
 the usual route check. If the request is unclear, Claude asks a question instead of guessing (answer it in the box).
 The result replaces the planned stops and sets **At the end** (hover, land, come home). A
 circle shows as one stop, centred on the building (or the place's OpenStreetMap outline, for
-a big place like a mall) and clear of it by the route corridor. It's checked as hidden
-turning points and flown as PX4's **Orbit** (the bridge's `orbit` command), at the height
-that clears every leg of it, until the app has counted the laps; a circle passing right
-beside a building too tall to fly over bends round it and is flown point to point instead.
+a big place like a mall) and clear of it by the route corridor. It's checked and flown as
+hidden turning points (8–16 a lap), without stopping, at the height that clears every leg
+of it; a circle passing right beside a building too tall to fly over bends round it.
 A hover waits at its stop for the time asked (it shows as a "Hovers" tag), and a height
 ("at 50 m") sets the planner's height. In the sim, "go west 150 m, circle there with a 25 m
-radius, hover for 10 seconds, then come home" flew as asked and landed 1 m from home.
+radius, hover for 10 seconds, then come home" flew as asked and landed at home.
 See [sim/bridge/compose.py](sim/bridge/compose.py) (the request and its JSON schema) and
 [frontend/src/drone/routeCompose.ts](frontend/src/drone/routeCompose.ts) (steps → route).
 
@@ -191,17 +207,18 @@ Each request costs roughly 1–3 cents (Opus 5.5 at $4 / $20 per million tokens 
 The bridge's unit tests for it use a fake client, no key needed:
 
 ```bash
-docker run --rm --entrypoint python tdot/px4-bridge:dev -m unittest compose_test -v
+docker run --rm --entrypoint python tdot/px4-bridge:dev -m unittest compose_test route_test -v
 ```
 
-`sim/tools/orbit_check.py` is a manual check of the orbit command (direction and radius):
-take off, orbit 30 m round a point clockwise for 40 s, land. Run it like the tests below.
+(`route_test` checks the route points the bridge accepts for missions.)
 
 ### Smoke tests
 
 Both check home is in Toronto, take off to 20 m and land. `flight_test.py` talks to PX4
 directly over MAVLink; `bridge_test.py` goes through the bridge's WebSocket exactly as the
-browser does: it checks the geofence is loaded and the 20 Hz state rate, flies forward
+browser does: it checks the geofence is loaded and the 20 Hz state rate, flies a route as
+a mission (take off, a stop, a hover, a pause and resume, a turning point, then land at the
+right spot; a route from the ground without a take-off is refused), flies forward
 with keyboard-style velocity messages, checks the hover and hand-back to Hold, flies to a
 point 60 m north, sets a return height and checks Return climbs to it before heading home,
 checks bad sim settings are refused and a good one is saved and reported,
@@ -235,10 +252,11 @@ WebSocket protocol (see [sim/bridge/bridge.py](sim/bridge/bridge.py)):
 
 | Direction | Message |
 |---|---|
-| bridge → app | `{"type":"status","px4Connected":true,"px4Version":"1.16.2","geofence":{…},"returnAltM":99,"returnPathPoints":4,"config":{…},"ai":true}` on connect and on change (`config`: the sim settings; `ai`: routes in words are available) |
+| bridge → app | `{"type":"status","px4Connected":true,"px4Version":"1.16.2","geofence":{…},"returnAltM":99,"returnPathPoints":4,"config":{…},"ai":true,"route":{"id":"…","current":3,"total":14,"state":"flying"}}` on connect and on change (`config`: the sim settings; `ai`: routes in words are available; `route`: the route PX4 is flying, the point it's flying to and `flying`/`paused`/`done`/`stopped`, or null) |
+| app → bridge | `{"type":"command","id":"…","action":"flyRoute","routeId":"…","points":[{"lat","lon","relAltM","through"?,"holdS"?,"action"?:"takeoff"\|"land"},…]}`: upload the route as a PX4 mission and start it (from the ground it must start with a take-off; it arms); `pauseRoute` / `resumeRoute`: hold, carry on (see [sim/bridge/route.py](sim/bridge/route.py)) |
 | bridge → app | `{"type":"state","state":{…}}` at 20 Hz, same fields as the app's `DroneState` |
 | app → bridge | `{"type":"command","id":"…","action":"composeRoute","text":"…","context":{"inAir":false,"relAltM":0,"plannerAltM":30,"ceilingM":120}}`: a route in words; the ack carries `"plan":{"summary","questions","steps"}`. Works without PX4; refused when the status's `"ai"` is false (no API key) |
-| app → bridge | `{"type":"command","id":"…","action":"takeoff","altitudeM":30}` (`takeoff`, `land`, `rtl`, `hold`, `arm`, `disarm`, `goto` with `lat`/`lon`/optional `relAltM`, `orbit` with `lat`/`lon`/`relAltM`/`radiusM`/`clockwise`/`speedMs`: circle round a point (PX4's Orbit mode, which MAVSDK reports as "Position"), `crash`, `reset`, `returnAlt` with `relAltM`: Return's height, and `returnPath` with `points` (drone → home, `lat`/`lon`/`relAltM`): the path PX4's Return follows, both leave keyboard flying alone; `config` with some sim settings: checked, saved and applied, works without PX4) |
+| app → bridge | `{"type":"command","id":"…","action":"takeoff","altitudeM":30}` (`takeoff`, `land`, `rtl`, `hold`, `arm`, `disarm`, `goto` with `lat`/`lon`/optional `relAltM`, `crash`, `reset`, `returnAlt` with `relAltM`: Return's height, and `returnPath` with `points` (drone → home, `lat`/`lon`/`relAltM`): the path PX4's Return follows, both leave keyboard flying alone; `config` with some sim settings: checked, saved and applied, works without PX4) |
 | bridge → app | `{"type":"ack","id":"…","ok":false,"error":"…"}` with PX4's reason if refused |
 | app → bridge | `{"type":"velocity","forwardMs":5,"rightMs":0,"downMs":0,"yawRateDegS":0}` ~10 Hz while keys are held (keyboard flying; body frame, down positive) |
 | bridge → app | `{"type":"notice","level":"error","message":"…"}` e.g. "Take off first" |

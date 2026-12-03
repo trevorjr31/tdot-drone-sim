@@ -4,7 +4,7 @@ import type { DroneView, FlyToTarget, HudInfo, RoutePreview } from './droneView'
 import { BatteryEstimator, batteryThresholds, type BatteryInfo } from './battery'
 import { DEFAULT_SIM_CONFIG, RETURN_MIN_ALT_M, returnMaxAltM, type SimConfig } from './simConfig'
 import { KeyboardFlight } from './keyboardFlight'
-import { Px4BridgeSource, type BridgeStatus, type Px4Command, type Px4CommandParams } from './px4Bridge'
+import { Px4BridgeSource, type BridgeRoute, type BridgeStatus, type Px4Command, type Px4CommandParams } from './px4Bridge'
 import type { CrashSite } from './crash'
 import { useCollisions } from './useCollisions'
 import { loadMassingIndex, loadMassingTile, loadPlaces } from '../data/torontoData'
@@ -26,8 +26,10 @@ import {
   routeSteps,
   realStops,
   returnSteps,
+  missionItems,
   missionPoints,
   stepStop,
+  withReturn,
   type BatteryCheck,
   type RouteEnding,
   type RouteEstimate,
@@ -119,17 +121,24 @@ export type ReturnPlan = {
   pathHome: boolean | null
 }
 
-/** A planned route being flown: its steps, the one in progress, and the stops. */
+/**
+ * A planned route PX4 is flying as a mission: its steps and stops, and the step each
+ * mission point belongs to (the bridge reports the point PX4 is flying to).
+ */
 type RouteRun = {
+  /** The id the bridge reports the route by. */
+  id: string
   steps: RouteStep[]
-  i: number
+  stepOf: number[]
   stops: FlyToTarget[]
   altM: number
-  phase: RoutePhase
   /** A planned route, or flying home (the Return button). */
   kind: 'route' | 'return'
-  /** After the last step: hover, (land: the last step is a landing), or fly home. */
+  /** After the last stop: hover, land, or fly home (then the way home is part of the steps). */
   ending: RouteEnding
+  /** The first step and stop of the way home (a route ending by coming home); the ends of the lists otherwise. */
+  returnFrom: number
+  homeFrom: number
 }
 
 /** A planned route in flight, as the panel shows it. */
@@ -147,8 +156,10 @@ export type RouteProgress = {
   finalDescent: boolean
   /** On a detour round buildings too tall to fly over. */
   detour: boolean
-  /** Flying home (the Return button) rather than a planned route. */
+  /** Flying home (the Return button, or a route's ending) rather than to the route's stops. */
   returning: boolean
+  /** Paused: PX4 holds where it is until resumed. */
+  paused: boolean
 }
 
 /** Pre-flight choice: free flying with the keyboard, or a planned route to a destination. */
@@ -212,10 +223,6 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
   const [composedAltM, setComposedAltM] = useState<{ altM: number; id: number } | null>(null)
   /** What the route does after its last stop (the planner's "At the end"). */
   const [routeEnding, setRouteEnding] = useState<RouteEnding>('hover')
-  /** Flying home after a route that ends that way (set once returnHome exists). */
-  const returnHomeRef = useRef<() => void>(() => {})
-  /** An orbit in progress: how far round it has gone from where it started, degrees. */
-  const orbitTrack = useRef<{ prev: number | null; turned: number }>({ prev: null, turned: 0 })
   /** The route being flown (state for rendering, ref for event handlers). */
   const [routeRun, setRouteRun] = useState<RouteRun | null>(null)
   const routeRunRef = useRef<RouteRun | null>(null)
@@ -225,8 +232,9 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
   }, [])
   /** The last planned route flown: where it started and its path (Return can retrace it). */
   const lastRoute = useRef<{ start: LatLon; path: FlyToTarget[] } | null>(null)
-  /** Starts step i of the route being flown (set in an effect: it needs the command helpers). */
-  const runStepRef = useRef<(i: number) => void>(() => {})
+  /** The route PX4 is flying as a mission, as the bridge reports it. */
+  const [bridgeRoute, setBridgeRoute] = useState<BridgeRoute | null>(px4.route)
+  useEffect(() => px4.onRoute(setBridgeRoute), [px4])
   const [routeSafety, setRouteSafety] = useState<RouteSafety | null>(null)
   /** Battery level and minutes left (from the drain rate) while flying. */
   const [battery, setBattery] = useState<BatteryInfo | null>(null)
@@ -267,34 +275,8 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
         setAutopilot(false)
       }
       wasFlying = flying
-      // Planned route: a take-off, climb or descent is done once at its height.
-      const run = routeRunRef.current
-      const step = run?.steps[run.i]
-      if (run && step && h) {
-        const rel = h.state.relAltM
-        let done =
-          step.kind === 'takeoff'
-            ? h.state.inAir && rel >= step.altM - ROUTE_HEIGHT_TOLERANCE_M
-            : step.kind === 'vertical' && Math.abs(rel - step.altM) <= ROUTE_HEIGHT_TOLERANCE_M
-        if (step.kind === 'orbit' && run.phase === 'circling') {
-          // Count the turning round the centre; done after the laps (back at the entry).
-          const t = orbitTrack.current
-          const b = bearingDeg(step, h.state)
-          if (t.prev !== null) t.turned += ((b - t.prev + 540) % 360) - 180
-          t.prev = b
-          done = Math.abs(t.turned) >= step.laps * 360 - ORBIT_DONE_EARLY_DEG
-        }
-        if (done) runStepRef.current(run.i + 1)
-      }
     })
-    const offTarget = droneView.onTargetChange((t) => {
-      setTarget(t)
-      // Reached a stop: fly-to targets clear themselves on arrival. Only during a flying
-      // leg: other commands (e.g. the take-off) clear the target too.
-      const run = routeRunRef.current
-      if (t || run?.phase !== 'flying') return
-      runStepRef.current(run.i + 1)
-    })
+    const offTarget = droneView.onTargetChange(setTarget)
     return () => {
       offHud()
       offTarget()
@@ -335,78 +317,44 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
     [px4, droneView],
   )
 
-  // Fly-to: PX4 flies to the point, at its current height unless one is given.
-  const flyTo = useCallback(
-    (lat: number, lon: number, label: string, relAltM?: number) => {
-      droneView?.setTarget({ lat, lon, label })
-      return px4Command('goto', { lat, lon, relAltM })
-    },
-    [droneView, px4Command],
-  )
-
+  // The route in flight: the step PX4 is on, from the mission point it's flying to (all
+  // done: past the last step). PX4 flies the route itself; the app only follows it.
+  /**
+   * The route being flown as the bridge last reported it, kept after the bridge clears it
+   * (on landing) so the panel doesn't jump back to the first step. Its disappearing
+   * mid-route means PX4 lost it (restarted); not once done, or landed.
+   */
+  const routeSeen = useRef<BridgeRoute | null>(null)
+  const [seenRoute, setSeenRoute] = useState<BridgeRoute | null>(null)
+  const live = routeRun && bridgeRoute?.id === routeRun.id ? bridgeRoute : routeRun && seenRoute?.id === routeRun.id ? seenRoute : null
+  const stepIndex = !routeRun || !live ? 0 : live.current >= routeRun.stepOf.length ? routeRun.steps.length : routeRun.stepOf[live.current]
   useEffect(() => {
-    runStepRef.current = (i) => {
-      const run = routeRunRef.current
-      if (!run) return
-      const fail = (ok: boolean) => {
-        if (ok || routeRunRef.current !== next) return
-        updateRun(null)
-        setAutopilot(false)
-      }
-      const step = run.steps[i]
-      if (!step) {
-        updateRun({ ...run, i, phase: 'arrived' })
-        // Ends by coming home: the Return button's flight home (round tall buildings), from here.
-        if (run.kind === 'route' && run.ending === 'return') returnHomeRef.current()
-        return
-      }
-      const nextFly = run.steps.find((st, k) => k > i && st.kind === 'fly')
-      const s = stateRef.current
-      const phase: RoutePhase =
-        step.kind === 'fly'
-          ? 'flying'
-          : step.kind === 'land'
-            ? 'landing'
-            : step.kind === 'hover'
-              ? 'hovering'
-              : step.kind === 'orbit'
-                ? 'circling'
-                : step.kind === 'vertical' && s && step.altM < s.relAltM
-              ? 'descending'
-              : 'climbing'
-      const next = { ...run, i, phase }
-      updateRun(next)
-      if (step.kind === 'fly') {
-        void flyTo(step.dest.lat, step.dest.lon, step.dest.label).then(fail)
-      } else if (step.kind === 'takeoff') {
-        void px4Command('takeoff', { altitudeM: step.altM }).then((ok) => {
-          fail(ok)
-          // Show where it's heading (the take-off command clears any fly-to target).
-          if (ok && nextFly?.kind === 'fly') droneView?.setTarget(nextFly.dest)
-        })
-      } else if (step.kind === 'land') {
-        void px4Command('land').then(fail) // done once landed (the HUD listener resets the run)
-      } else if (step.kind === 'hover') {
-        // PX4 holds position after the fly-to; wait, then carry on (unless the run changed meanwhile).
-        window.setTimeout(() => routeRunRef.current === next && runStepRef.current(i + 1), step.seconds * 1000)
-      } else if (step.kind === 'orbit') {
-        orbitTrack.current = { prev: null, turned: 0 }
-        void px4Command('orbit', {
-          lat: step.lat,
-          lon: step.lon,
-          relAltM: step.altM,
-          radiusM: step.radiusM,
-          clockwise: step.clockwise,
-          // PX4 flies orbits at about 70% of this (ORBIT_SPEED_OF_CRUISE, for the estimate).
-          speedMs: simConfigRef.current.cruiseMs,
-        }).then(fail) // done once round (the HUD listener counts the laps)
-      } else {
-        if (nextFly?.kind === 'fly') droneView?.setTarget(nextFly.dest)
-        const at = step.atStart && s ? s : step
-        void px4Command('goto', { lat: at.lat, lon: at.lon, relAltM: step.altM }).then(fail)
-      }
+    const run = routeRunRef.current
+    if (!run) return
+    if (bridgeRoute?.id === run.id) {
+      routeSeen.current = bridgeRoute
+      setSeenRoute(bridgeRoute)
     }
-  }, [flyTo, px4Command, droneView, updateRun])
+    const seen = routeSeen.current
+    const lost = !bridgeRoute && seen?.id === run.id && seen.state !== 'done' && inAirRef.current
+    if (!lost && !(bridgeRoute?.id === run.id && bridgeRoute.state === 'stopped')) return
+    // Something else took over (PX4 itself, e.g. a low-battery Return; another app; a PX4 restart).
+    updateRun(null)
+    setAutopilot(false)
+    setMission('free')
+    droneView?.setTarget(null)
+    setPx4Error(`The route stopped: PX4 took over (${stateRef.current?.flightMode ?? 'another mode'}).`)
+  }, [bridgeRoute, droneView, updateRun])
+  // Where it's heading: the next stop (not circle points, which come every few seconds).
+  const headingTo = routeRun?.steps.find((st, k) => k >= stepIndex && (st.kind === 'fly' || st.kind === 'hover' || st.kind === 'land'))
+  const headingKey = routeRun && headingTo?.kind === 'fly' && !headingTo.dest.circle ? `${routeRun.id}|${stepIndex}` : null
+  useEffect(() => {
+    if (!headingKey) return
+    const run = routeRunRef.current
+    const [, k] = headingKey.split('|')
+    const next = run?.steps.find((st, j) => j >= Number(k) && st.kind === 'fly')
+    if (next?.kind === 'fly') droneView?.setTarget(next.dest)
+  }, [droneView, headingKey])
 
   // Building data for route checks.
   useEffect(() => {
@@ -543,7 +491,7 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
   const preview = planSteps
     ? planPreview(planPath, planSteps)
     : autopilot && routeRun
-      ? remainingPreview(routeRun.stops, routeRun.steps, routeRun.i)
+      ? remainingPreview(routeRun.stops, routeRun.steps, stepIndex)
       : null
   const previewKey = JSON.stringify(preview)
   useEffect(() => {
@@ -552,20 +500,26 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
 
   let routeProgress: RouteProgress | null = null
   if (autopilot && routeRun) {
-    const { steps, stops, i, phase } = routeRun
-    // Count only the stops the user chose: a detour's turning points belong to the stop after them.
-    const at = stepStop(steps, Math.max(0, i), stops.length)
-    const real = realStops(stops)
-    const next = real.find(([k]) => k >= at) ?? real[real.length - 1]
+    const { steps, stops } = routeRun
+    const i = stepIndex
     const step = steps[i]
+    const phase = phaseOf(step, hud?.state.relAltM ?? 0)
+    const returning = routeRun.kind === 'return' || i >= routeRun.returnFrom
+    // Count only the stops the user chose (not the way home): a detour's turning points
+    // belong to the stop after them, a circle's points to the stop it starts at.
+    const at = Math.min(stepStop(steps, i, stops.length), routeRun.homeFrom - 1)
+    const real = realStops(stops.slice(0, routeRun.homeFrom))
+    const circling = phase === 'circling'
+    const next = (circling ? [...real].reverse().find(([k]) => k <= at) : real.find(([k]) => k >= at)) ?? real[real.length - 1]
     routeProgress = {
       phase,
-      stopIndex: next[1],
+      stopIndex: next?.[1] ?? 0,
       stopCount: real.length,
-      stopLabel: stops[next[0]]?.label ?? 'the destination',
-      detour: !!stops[at]?.via,
-      returning: routeRun.kind === 'return',
-      heightM: step ? ('altM' in step ? step.altM : 0) : routeRun.altM,
+      stopLabel: (next && stops[next[0]]?.label) ?? 'the destination',
+      detour: !circling && !!stops[stepStop(steps, i, stops.length)]?.via,
+      returning,
+      paused: live?.state === 'paused',
+      heightM: step ? ('altM' in step ? step.altM : (hud?.state.relAltM ?? 0)) : routeRun.altM,
       remaining: step && start ? estimateRoute(start, steps.slice(i), simConfig) : null,
       finalDescent: phase === 'descending' && !steps.some((st, k) => k > i && st.kind === 'fly'),
     }
@@ -645,8 +599,8 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
       const start = { lat: s.lat, lon: s.lon, relAltM: s.relAltM, inAir: inAirRef.current }
       let legMinSafe = routeStops.map(() => 0)
       let path = routeStops
-      if (routeSafety) {
-        const check = await checkRoute(routeSafety, s, routeStops, config.ceilingM).catch(() => null)
+      const check = routeSafety ? await checkRoute(routeSafety, s, routeStops, config.ceilingM).catch(() => null) : null
+      {
         if (check?.status === 'done') {
           const problem = routeProblem(check, altM, config.ceilingM)
           if (problem) {
@@ -674,13 +628,33 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
           }
         }
       }
-      const steps = routeSteps(start, path, legMinSafe, altM, routeEnding)
+      let plan = { steps: routeSteps(start, path, legMinSafe, altM, routeEnding), stops: path }
+      let returnFrom = plan.steps.length
+      if (routeEnding === 'return') {
+        // The way home from the last stop is part of the mission (as the Return button flies it).
+        const home: FlyToTarget = { lat: s.home.lat, lon: s.home.lon, label: 'Home' }
+        const homePath = check?.status === 'done' ? check.homePath : [home]
+        if (!homePath) {
+          setPx4Error('No way home round the buildings from the last stop: choose another ending.')
+          return
+        }
+        const homeLegs = check?.status === 'done' ? check.homeLegMinSafeM : [0]
+        const last = path[path.length - 1]
+        const from = { lat: last.lat, lon: last.lon, relAltM: endHeight(plan.steps, altM), inAir: true }
+        const back = returnSteps(from, homePath, homeLegs, RETURN_MIN_ALT_M, config.afterReturn === 'land')
+        const joined = withReturn(plan.steps, path, back, homePath)
+        plan = joined
+        returnFrom = joined.returnFrom
+      }
+      const { items, stepOf } = missionItems(start, plan.steps)
+      const id = crypto.randomUUID()
+      if (!(await px4Command('flyRoute', { points: items, routeId: id }))) return
+      if (!start.inAir) droneView?.clearTrail()
       setAutopilot(true)
       lastRoute.current = { start: { lat: s.lat, lon: s.lon }, path }
-      updateRun({ steps, i: -1, stops: path, altM, phase: 'climbing', kind: 'route', ending: routeEnding })
-      runStepRef.current(0)
+      updateRun({ id, steps: plan.steps, stepOf, stops: plan.stops, altM, kind: 'route', ending: routeEnding, returnFrom, homeFrom: path.length })
     },
-    [routeStops, routeSafety, updateRun, routeEnding],
+    [routeStops, routeSafety, updateRun, routeEnding, px4Command, droneView],
   )
 
   /** Leave the autopilot: the drone holds where it is and the manual controls take over. */
@@ -750,11 +724,15 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
       return pxReturn('No way home round the buildings found: PX4 is flying straight home (watch for tall buildings).')
     const start = { lat: s.lat, lon: s.lon, relAltM: s.relAltM, inAir: inAirRef.current }
     const steps = returnSteps(start, check.path, check.legMinSafeM, RETURN_MIN_ALT_M, config.afterReturn === 'land')
+    const { items, stepOf } = missionItems(start, steps)
+    const id = crypto.randomUUID()
+    if (!(await px4Command('flyRoute', { points: items, routeId: id })))
+      return pxReturn('Couldn’t start the flight home round the buildings: PX4 is flying straight home (watch for tall buildings).')
     setMission('free')
     setRouteStops([])
     setAutopilot(true)
-    updateRun({ steps, i: -1, stops: check.path, altM: RETURN_MIN_ALT_M, phase: 'climbing', kind: 'return', ending: 'hover' })
-    runStepRef.current(0)
+    const n = check.path.length
+    updateRun({ id, steps, stepOf, stops: check.path, altM: RETURN_MIN_ALT_M, kind: 'return', ending: 'hover', returnFrom: 0, homeFrom: n })
   }, [routeSafety, px4Command, updateRun])
 
   // Building collisions: PX4 doesn't know about buildings, so the app decides it crashed.
@@ -770,9 +748,6 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
     },
     [droneView, px4Command, updateRun],
   )
-  useEffect(() => {
-    returnHomeRef.current = () => void returnHome()
-  }, [returnHome])
   const collision = useCollisions(px4, onBuildingHit, !crashed)
 
   /** Back to the start: PX4 restarts with the drone at home, and the wreck is cleared. */
@@ -934,6 +909,8 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
         battery,
         autopilot,
         onTakeOver: takeOver,
+        onPauseRoute: () => void px4Command('pauseRoute'),
+        onResumeRoute: () => void px4Command('resumeRoute'),
         onReturnHome: () => void returnHome(),
       },
       inAir: hud?.state.inAir ?? false,
@@ -984,14 +961,22 @@ function batteryFor(
   return { ...checkBattery(s.battery, route, home, config), home }
 }
 
-/** An orbit counts as done this many degrees short of its laps (PX4 carries on round until the next command). */
-const ORBIT_DONE_EARLY_DEG = 5
+/** What the drone is doing on a route step (`relAltM`: its height now); past the last step it has arrived. */
+function phaseOf(step: RouteStep | undefined, relAltM: number): RoutePhase {
+  if (!step) return 'arrived'
+  if (step.kind === 'fly') return step.dest.circle ? 'circling' : 'flying'
+  if (step.kind === 'land') return 'landing'
+  if (step.kind === 'hover') return 'hovering'
+  return step.kind === 'vertical' && step.altM < relAltM - ROUTE_HEIGHT_TOLERANCE_M ? 'descending' : 'climbing'
+}
 
-/** Compass bearing from `from` to `to`, degrees. */
-function bearingDeg(from: LatLon, to: LatLon): number {
-  const x = (to.lon - from.lon) * 111_320 * Math.cos((from.lat * Math.PI) / 180)
-  const y = (to.lat - from.lat) * 110_574
-  return (Math.atan2(x, y) * 180) / Math.PI
+/** The height a route ends at: its last climb, descent or leg (`altM` if none). */
+function endHeight(steps: RouteStep[], altM: number): number {
+  for (let k = steps.length - 1; k >= 0; k--) {
+    const st = steps[k]
+    if (st.kind === 'takeoff' || st.kind === 'vertical' || st.kind === 'fly') return st.altM
+  }
+  return altM
 }
 
 /** Re-send the path home to PX4 after the drone moves this far, metres. */

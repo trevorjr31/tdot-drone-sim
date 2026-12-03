@@ -95,9 +95,10 @@ the address with `VITE_BRIDGE_URL`. Telemetry arrives as a
     the route's **distance and flight time** (at the sim config's speeds, calibrated in the
     sim) and its **battery**: what's left at the last stop and back home after flying home
     from there the way Return would (round tall buildings if it has to). Take off is refused if it would get home with less than the critical level
-    (15% by default). The map shows the stops and the path in grey. The drone flies the route on autopilot: the panel shows which
-    stop it's heading for, the distance and time to go, and a single **Take over controls**
-    button, which stops the autopilot (PX4 holds where it is) and switches to the manual
+    (15% by default). The map shows the stops and the path in grey. PX4 flies the whole route itself, as a mission (it carries on
+    if the page closes): the panel shows which stop it's heading for, the distance and time
+    to go, **Pause** / **Carry on** (PX4 holds where it is, then resumes), and **Take over
+    controls**, which stops the route (PX4 holds where it is) and switches to the manual
     controls below. *Back* returns to the choice.
   - **Route safety**: PX4 doesn't know about buildings, so the app checks the straight line
     of each leg against the City massing (a 15 m strip either side) and the panel names the
@@ -121,7 +122,7 @@ the address with `VITE_BRIDGE_URL`. Telemetry arrives as a
   **Plan a route** at the bottom opens the route planner in the air: choose the stops
   and height, then **Fly there** hands over to the autopilot (same route safety; from the
   air it never descends before arriving). *Back* returns to the controls.
-  **Return** flies home on autopilot by the shortest safe way: straight, or round buildings
+  **Return** flies home on autopilot (as a PX4 mission) by the shortest safe way: straight, or round buildings
   too tall to fly over, each leg at a height that clears its buildings, then lands. While
   flying, the same path is kept loaded in PX4 so its own returns (geofence, low battery)
   follow it too (see "Return home" in the top-level README). If there's no way round under

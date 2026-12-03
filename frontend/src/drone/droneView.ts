@@ -62,8 +62,8 @@ export type FlyToTarget = {
   /** A point on a circle (one of the hidden turning points after its entry stop). */
   circle?: boolean
   /**
-   * A circle starts here (the entry stop): its points follow as `circle` stops. Flown as
-   * PX4's Orbit round the centre when nothing had to be added between them (a detour).
+   * A circle starts here (the entry stop): its points follow as `circle` stops, flown
+   * through without stopping. Its centre and size (to bend it round tall buildings).
    */
   orbit?: { lat: number; lon: number; radiusM: number; laps: number; clockwise: boolean }
 }

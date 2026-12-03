@@ -1,6 +1,20 @@
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_SIM_CONFIG } from './simConfig'
-import { checkBattery, estimateReturn, estimateRoute, formatDistance, missionPoints, returnSteps, formatDuration, formatLatLon, legCrossings, routeSteps, type RouteStart } from './routePlan'
+import {
+  checkBattery,
+  estimateReturn,
+  estimateRoute,
+  formatDistance,
+  missionItems,
+  missionPoints,
+  returnSteps,
+  formatDuration,
+  formatLatLon,
+  legCrossings,
+  routeSteps,
+  withReturn,
+  type RouteStart,
+} from './routePlan'
 
 const ground: RouteStart = { lat: 43.65, lon: -79.38, relAltM: 0, inAir: false }
 // About 800 m east, then 800 m north of that.
@@ -11,7 +25,7 @@ describe('routeSteps', () => {
   it('takes off to the first crossing height, flies, then descends to the chosen height', () => {
     expect(routeSteps(ground, [a], [80], 40)).toEqual([
       { kind: 'takeoff', altM: 80 },
-      { kind: 'fly', stop: 0, dest: a, altM: 80 },
+      { kind: 'fly', stop: 0, dest: a, altM: 80, through: false },
       { kind: 'vertical', altM: 40, lat: a.lat, lon: a.lon, atStart: false },
     ])
   })
@@ -63,8 +77,8 @@ describe('estimate vs a real flight', () => {
     // Take off to 37 m, 210 m to stop 1, 250 m to stop 2, descend 7 m.
     const steps = [
       { kind: 'takeoff' as const, altM: 37 },
-      { kind: 'fly' as const, stop: 0, dest: { lat: 43.65255, lon: -79.3859, label: '1' }, altM: 37 },
-      { kind: 'fly' as const, stop: 1, dest: { lat: 43.65480, lon: -79.3859, label: '2' }, altM: 37 },
+      { kind: 'fly' as const, stop: 0, dest: { lat: 43.65255, lon: -79.3859, label: '1' }, altM: 37, through: false },
+      { kind: 'fly' as const, stop: 1, dest: { lat: 43.65480, lon: -79.3859, label: '2' }, altM: 37, through: false },
       { kind: 'vertical' as const, altM: 30, lat: 43.6548, lon: -79.3859, atStart: false },
     ]
     const start = { lat: 43.65255, lon: -79.38330, relAltM: 0, inAir: false }
@@ -79,7 +93,7 @@ describe('battery estimate', () => {
   it('uses about 5% a minute while hovering (20-minute battery)', () => {
     // A 1.2 km leg at 4 m/s is 5 min, slightly cheaper than hovering while cruising.
     const air = { ...ground, relAltM: 30, inAir: true }
-    const e = estimateRoute(air, [{ kind: 'fly', stop: 0, dest: { lat: 43.6608, lon: -79.38, label: 'x' }, altM: 30 }], config)
+    const e = estimateRoute(air, [{ kind: 'fly', stop: 0, dest: { lat: 43.6608, lon: -79.38, label: 'x' }, altM: 30, through: false }], config)
     expect(e.timeS / 60).toBeCloseTo(5.1, 0)
     expect(e.battery).toBeGreaterThan(0.22)
     expect(e.battery).toBeLessThan(0.26)
@@ -161,25 +175,82 @@ describe('route endings, hovers and circles', () => {
     expect(withHover.battery - without.battery).toBeCloseTo(30 / (DEFAULT_SIM_CONFIG.batteryMin * 60), 5)
   })
 
-  it('flies a circle as one orbit, at the height that clears all its legs', () => {
+  it('flies a circle point to point without stopping, at the height that clears all its legs', () => {
     const steps = routeSteps(ground, [e, p1, p2, p3, b], [30, 30, 70, 40, 30], 30)
-    expect(steps.map((s) => s.kind)).toEqual(['takeoff', 'fly', 'vertical', 'orbit', 'vertical', 'fly'])
+    expect(steps.map((s) => s.kind)).toEqual(['takeoff', 'fly', 'vertical', 'fly', 'fly', 'fly', 'vertical', 'fly'])
     expect(steps[2]).toMatchObject({ altM: 70, lat: e.lat })
-    expect(steps[3]).toMatchObject({ kind: 'orbit', lat: e.orbit.lat, radiusM: 55, laps: 2, clockwise: true, altM: 70, stop: 3 })
-    // Time: two laps of the circle, not the points' chords.
-    const est = estimateRoute(ground, steps)
-    expect(est.distanceM).toBeGreaterThan(2 * 2 * Math.PI * 55)
+    expect(steps.slice(3, 6)).toMatchObject([
+      { altM: 70, through: true },
+      { altM: 70, through: true },
+      { altM: 70, through: true, stop: 3 },
+    ])
+    expect(steps[1]).toMatchObject({ through: false })
+    expect(legCrossings(ground, [30, 30, 70, 40, 30], 30, [e, p1, p2, p3, b])).toEqual([30, 70, 70, 70, 30])
   })
 
-  it('flies the points instead when a detour was added between them (the circle bent round a tower)', () => {
-    const detour = { lat: 43.6612, lon: -79.3695, label: 'Detour to Circling X', via: true }
-    const steps = routeSteps(ground, [e, p1, detour, p2, p3], [30, 30, 30, 30, 30], 30)
-    expect(steps.some((s) => s.kind === 'orbit')).toBe(false)
-    expect(steps.filter((s) => s.kind === 'fly')).toHaveLength(5)
+  it('times a circle as flown in the sim: 30 m radius, 12 points, one lap in ~62 s', () => {
+    const c = { lat: 43.66, lon: -79.37 }
+    const kx = 111_320 * Math.cos((c.lat * Math.PI) / 180)
+    const ring = Array.from({ length: 12 }, (_, k) => {
+      const t = Math.PI + ((k + 1) * Math.PI) / 6
+      return { lat: c.lat + (30 * Math.cos(t)) / 110_574, lon: c.lon + (30 * Math.sin(t)) / kx, label: 'Circling', via: true, circle: true }
+    })
+    const air = { lat: c.lat - 30 / 110_574, lon: c.lon, relAltM: 30, inAir: true }
+    const t = estimateRoute(air, routeSteps(air, ring, ring.map(() => 0), 30)).timeS
+    expect(t).toBeGreaterThan(55)
+    expect(t).toBeLessThan(70)
   })
 
   it('hovers after a circle when asked', () => {
     const steps = routeSteps(ground, [e, p1, p2, { ...p3, hoverS: 10 }], [30, 30, 30, 30], 30)
-    expect(steps.map((s) => s.kind)).toEqual(['takeoff', 'fly', 'orbit', 'hover'])
+    expect(steps.map((s) => s.kind)).toEqual(['takeoff', 'fly', 'fly', 'fly', 'fly', 'hover'])
+  })
+})
+
+describe('missionItems', () => {
+  it('makes each step one PX4 point: take-off, stops, a hover, turning points, a landing', () => {
+    const steps = routeSteps(ground, [{ ...a, hoverS: 20 }, { ...b, via: true }, a], [60, 60, 60], 30, 'land')
+    const { items, stepOf } = missionItems(ground, steps)
+    expect(items).toEqual([
+      { lat: ground.lat, lon: ground.lon, relAltM: 60, action: 'takeoff' },
+      { lat: a.lat, lon: a.lon, relAltM: 60 },
+      { lat: a.lat, lon: a.lon, relAltM: 60, holdS: 20 },
+      { lat: b.lat, lon: b.lon, relAltM: 60, through: true },
+      { lat: a.lat, lon: a.lon, relAltM: 60 },
+      { lat: a.lat, lon: a.lon, relAltM: 60, action: 'land' },
+    ])
+    expect(stepOf).toEqual([0, 1, 2, 3, 4, 5])
+  })
+
+  it('climbs and descends on the spot, as the steps do', () => {
+    const steps = routeSteps(ground, [a, b], [0, 90], 50)
+    const { items } = missionItems(ground, steps)
+    expect(items.map((p) => p.relAltM)).toEqual([50, 50, 90, 90, 50])
+    expect(items[2]).toMatchObject({ lat: a.lat, lon: a.lon })
+  })
+
+  it('in the air, starts at the drone (PX4 refuses a far first point), counted as the first step', () => {
+    const air = { ...ground, relAltM: 40, inAir: true }
+    const { items, stepOf } = missionItems(air, routeSteps(air, [a], [0], 40))
+    expect(items[0]).toEqual({ lat: air.lat, lon: air.lon, relAltM: 40 })
+    expect(stepOf).toEqual([0, 0])
+    // A climb at the start is already at the drone.
+    const climb = missionItems({ ...air, relAltM: 20 }, routeSteps({ ...air, relAltM: 20 }, [a], [60], 60))
+    expect(climb.items[0]).toEqual({ lat: air.lat, lon: air.lon, relAltM: 60 })
+    expect(climb.stepOf).toEqual([0, 1])
+  })
+})
+
+describe('withReturn', () => {
+  it('puts the way home after the route, its stops numbered after the route’s', () => {
+    const home = { lat: ground.lat, lon: ground.lon, label: 'Home' }
+    const route = routeSteps(ground, [a, b], [30, 30], 30, 'return')
+    const from = { lat: b.lat, lon: b.lon, relAltM: 30, inAir: true }
+    const back = returnSteps(from, [{ ...a, via: true }, home], [30, 30], 20, true)
+    const r = withReturn(route, [a, b], back, [{ ...a, via: true }, home])
+    expect(r.returnFrom).toBe(route.length)
+    expect(r.stops.map((s) => s.label)).toEqual(['A', 'B', 'A', 'Home'])
+    expect(r.steps.filter((s) => s.kind === 'fly').map((s) => s.stop)).toEqual([0, 1, 2, 3])
+    expect(r.steps.at(-1)).toEqual({ kind: 'land', lat: home.lat, lon: home.lon })
   })
 })

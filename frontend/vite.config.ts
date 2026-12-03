@@ -7,6 +7,9 @@ import { viteStaticCopy } from 'vite-plugin-static-copy'
 // The base URL itself is set in src/cesium/setup.ts.
 const cesiumSource = 'node_modules/cesium/Build/Cesium'
 const cesiumBaseUrl = 'cesium'
+// The plugin keeps the source folders under dest; strip node_modules/cesium/Build/Cesium so
+// Assets etc. land at /cesium/Assets, not /cesium/node_modules/cesium/Build/Cesium/Assets.
+const rename = { stripBase: cesiumSource.split('/').length }
 
 // https://vite.dev/config/
 export default defineConfig({
@@ -14,10 +17,10 @@ export default defineConfig({
     react(),
     viteStaticCopy({
       targets: [
-        { src: `${cesiumSource}/ThirdParty`, dest: cesiumBaseUrl },
-        { src: `${cesiumSource}/Workers`, dest: cesiumBaseUrl },
-        { src: `${cesiumSource}/Assets`, dest: cesiumBaseUrl },
-        { src: `${cesiumSource}/Widgets`, dest: cesiumBaseUrl },
+        { src: `${cesiumSource}/ThirdParty`, dest: cesiumBaseUrl, rename },
+        { src: `${cesiumSource}/Workers`, dest: cesiumBaseUrl, rename },
+        { src: `${cesiumSource}/Assets`, dest: cesiumBaseUrl, rename },
+        { src: `${cesiumSource}/Widgets`, dest: cesiumBaseUrl, rename },
       ],
     }),
   ],

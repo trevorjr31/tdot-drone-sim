@@ -94,7 +94,7 @@ describe('compilePlan', () => {
     const [lx, ly] = xy(pts[pts.length - 1])
     expect(Math.hypot(ex - lx, ey - ly)).toBeLessThan(0.01)
     expect(pts.slice(1).every((p) => p.via && p.circle)).toBe(true)
-    // Flown as an orbit round the centre.
+    // Its centre and size, on the entry stop.
     expect(pts[0].orbit).toMatchObject({ radiusM: 20, laps: 1, clockwise: true })
     expect(xy(pts[0].orbit!)[1]).toBeCloseTo(100, 3)
     expect(route.ending).toBe('return')
@@ -332,7 +332,7 @@ describe('bendCircles', () => {
       const r = (await bendCircles(r0, async (p) => east(p)))!
       expect(r.bent).toBe(true)
       expect(r.stops.some(east)).toBe(false)
-      // Bent: flown point to point, not as an orbit.
+      // Bent: no longer one centre and radius.
       expect(r.stops.some((p) => p.orbit)).toBe(false)
       // Still one labelled stop for the circle, closing back on itself.
       const real = r.stops.filter((p) => !p.via && p.label.startsWith('Circle'))

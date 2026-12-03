@@ -78,6 +78,9 @@ type Props = {
     /** The autopilot is flying a planned route. */
     autopilot: boolean
     onTakeOver: () => void
+    /** Pause the route (PX4 holds where it is) and carry on with it. */
+    onPauseRoute: () => void
+    onResumeRoute: () => void
     /** Fly home on autopilot, round tall buildings, then land (the Return button). */
     onReturnHome: () => void
 
@@ -526,7 +529,7 @@ function FlightControls(p: Props['px4']) {
   )
 }
 
-/** Planned route in flight: the autopilot flies; the only option is to take over. */
+/** Planned route in flight: PX4 flies it; it can be paused, or the pilot can take over. */
 function Autopilot(p: Props['px4']) {
   const r = p.routeProgress
   const stop = r ? (
@@ -541,6 +544,8 @@ function Autopilot(p: Props['px4']) {
   const round = r?.detour && ', round tall buildings'
   const status = !r ? (
     <>Flying…</>
+  ) : r.paused ? (
+    <>Paused: holding where it is.</>
   ) : r.returning ? (
     r.phase === 'climbing' ? (
       <>Climbing to {h}, then flying home…</>
@@ -588,10 +593,23 @@ function Autopilot(p: Props['px4']) {
       )}
       <BatteryWarning battery={p.battery} config={p.simConfig} />
       {!r?.returning && <ReturnWarning plan={p.returnPlan} />}
+      {r && r.phase !== 'arrived' && (
+        <button
+          type="button"
+          className="btn btn--block"
+          onClick={r.paused ? p.onResumeRoute : p.onPauseRoute}
+          disabled={p.busy === 'pauseRoute' || p.busy === 'resumeRoute'}
+        >
+          {r.paused ? 'Carry on' : 'Pause'}
+        </button>
+      )}
       <button type="button" className="btn btn--primary btn--block" onClick={p.onTakeOver} disabled={p.busy === 'hold'}>
         Take over controls
       </button>
-      <div className="drone-panel__hint">Stops the autopilot (the drone holds where it is) and gives you the controls.</div>
+      <div className="drone-panel__hint">
+        PX4 flies the whole route itself, even if this page closes. Taking over stops it (the drone holds where it is) and
+        gives you the controls.
+      </div>
     </>
   )
 }

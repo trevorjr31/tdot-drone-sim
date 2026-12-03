@@ -345,7 +345,7 @@ export async function bendCircles(
       next = c.lastStop + 1
       continue
     }
-    // Bent: flown point to point (round the building), not as an orbit.
+    // Bent: its points go round the building, so it no longer has one centre and radius.
     const order = [...ring.slice(start), ...ring.slice(0, start)].filter((_, k) => !flags[(start + k) % ring.length])
     const { orbit: _orbit, ...first } = ring[0]
     void _orbit

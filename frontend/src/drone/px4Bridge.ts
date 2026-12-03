@@ -1,5 +1,6 @@
 import type { VelocityCommand } from './keyboardFlight'
 import { parseComposePlan, type ComposePlan } from './routeCompose'
+import type { MissionItem } from './routePlan'
 import { parseSimConfig, type SimConfig } from './simConfig'
 import type { DroneSource, DroneState } from './types'
 
@@ -18,7 +19,22 @@ export type BridgeStatus =
   | 'px4-offline'
   | 'connected'
 
-export type Px4Command = 'takeoff' | 'land' | 'rtl' | 'hold' | 'arm' | 'disarm' | 'goto' | 'crash' | 'reset' | 'returnAlt' | 'returnPath' | 'config' | 'orbit'
+export type Px4Command =
+  | 'takeoff'
+  | 'land'
+  | 'rtl'
+  | 'hold'
+  | 'arm'
+  | 'disarm'
+  | 'goto'
+  | 'crash'
+  | 'reset'
+  | 'returnAlt'
+  | 'returnPath'
+  | 'config'
+  | 'flyRoute'
+  | 'pauseRoute'
+  | 'resumeRoute'
 
 export type Px4CommandParams = {
   /** takeoff: height above launch. */
@@ -27,14 +43,33 @@ export type Px4CommandParams = {
   lat?: number
   lon?: number
   relAltM?: number
-  /** returnPath: the path home for PX4's own Return, drone → home ([] clears it). */
-  points?: { lat: number; lon: number; relAltM: number }[]
-  /** orbit: circle round lat/lon at relAltM, this radius, clockwise or not (seen from above), at this speed. */
-  radiusM?: number
-  clockwise?: boolean
-  speedMs?: number
+  /**
+   * returnPath: the path home for PX4's own Return, drone → home ([] clears it). flyRoute:
+   * the route as PX4 mission points (see routePlan.ts, missionItems).
+   */
+  points?: MissionItem[]
+  /** flyRoute: an id the bridge reports the route by. */
+  routeId?: string
   /** config: the sim settings to change (the bridge saves and applies them). */
   config?: Partial<SimConfig>
+}
+
+/**
+ * The route PX4 is flying as a mission, as the bridge reports it: the point it's flying to
+ * (0-based, `total` once done) and whether it's flying, paused, done (the last point
+ * reached) or stopped (something else took over).
+ */
+export type BridgeRoute = { id: string; current: number; total: number; state: 'flying' | 'paused' | 'done' | 'stopped' }
+
+function parseBridgeRoute(r: unknown): BridgeRoute | null {
+  if (!r || typeof r !== 'object') return null
+  const o = r as Record<string, unknown>
+  return typeof o.id === 'string' &&
+    typeof o.current === 'number' &&
+    typeof o.total === 'number' &&
+    ['flying', 'paused', 'done', 'stopped'].includes(o.state as string)
+    ? (o as BridgeRoute)
+    : null
 }
 
 export type GeofenceStatus = {
@@ -56,6 +91,7 @@ type ServerMessage =
       config?: unknown
       /** The bridge can ask Claude to plan routes described in words (it has an API key). */
       ai?: boolean
+      route?: unknown
     }
   | { type: 'state'; state: DroneState }
   | { type: 'ack'; id: string; ok: boolean; error: string | null; plan?: unknown }
@@ -114,6 +150,8 @@ export class Px4BridgeSource implements DroneSource {
   private _returnPathPoints = 0
   private _config: SimConfig | null = null
   private _ai = false
+  private _route: BridgeRoute | null = null
+  private readonly routeListeners = new Set<(r: BridgeRoute | null) => void>()
   private readonly configListeners = new Set<(c: SimConfig | null) => void>()
   private readonly listeners = new Set<(s: DroneState) => void>()
   private readonly statusListeners = new Set<(s: BridgeStatus) => void>()
@@ -152,6 +190,16 @@ export class Px4BridgeSource implements DroneSource {
   /** The bridge can plan routes described in words (it has an Anthropic API key). */
   get ai() {
     return this._ai
+  }
+
+  /** The route PX4 is flying (or last flew) as a mission, or null. */
+  get route() {
+    return this._route
+  }
+
+  onRoute(listener: (r: BridgeRoute | null) => void) {
+    this.routeListeners.add(listener)
+    return () => void this.routeListeners.delete(listener)
   }
 
   /** The sim settings the bridge has applied (null until it reports them). */
@@ -279,6 +327,11 @@ export class Px4BridgeSource implements DroneSource {
       this._returnAltM = msg.returnAltM ?? null
       this._returnPathPoints = msg.returnPathPoints ?? 0
       this._ai = msg.ai === true
+      const route = parseBridgeRoute(msg.route)
+      if (JSON.stringify(route) !== JSON.stringify(this._route)) {
+        this._route = route
+        for (const listener of this.routeListeners) listener(route)
+      }
       const config = parseSimConfig(msg.config)
       if (JSON.stringify(config) !== JSON.stringify(this._config)) {
         this._config = config

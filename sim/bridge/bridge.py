@@ -5,17 +5,19 @@ Browsers can't speak MAVLink over UDP, so this service connects to PX4 with
 MAVSDK and exposes a WebSocket the React app talks to:
 
   server → client  {"type": "status", "px4Connected": bool, "px4Version": str|null, "geofence": {...},
-                    "returnAltM": number|null, "config": {...SimConfig}, "ai": bool}
+                    "returnAltM": number|null, "config": {...SimConfig}, "ai": bool,
+                    "route": {"id", "current", "total", "state"}|null}  (route: see "Routes" below)
                    {"type": "state",  "state": {...DroneState...}}        (RATE_HZ)
                    {"type": "ack",    "id": str, "ok": bool, "error": str|null, "plan"?: {...}}  (plan: composeRoute)
                    {"type": "notice", "level": "error", "message": str}   (e.g. offboard refused)
   client → server  {"type": "command", "id": str,
-                    "action": "takeoff"|"land"|"rtl"|"hold"|"arm"|"disarm"|"goto"|"crash"|"reset"|"returnAlt"|"returnPath"|"config"|"composeRoute"|"orbit",
+                    "action": "takeoff"|"land"|"rtl"|"hold"|"arm"|"disarm"|"goto"|"crash"|"reset"|"returnAlt"|"returnPath"|"config"|"composeRoute"
+                              |"flyRoute"|"pauseRoute"|"resumeRoute",
                     "altitudeM"?: number, "lat"?: number, "lon"?: number, "relAltM"?: number,
                     "config"?: {...some SimConfig fields},
                     "points"?: [{"lat", "lon", "relAltM"}, ...],  (returnPath: drone → home)
                     "text"?: str, "context"?: {...},  (composeRoute: the pilot's words, see compose.py)
-                    "radiusM"?: number, "clockwise"?: bool, "speedMs"?: number}  (orbit: round lat/lon at relAltM)
+                    "routeId"?: str, "points"?: [...]}  (flyRoute: the route's points, see route.py)
                    {"type": "velocity", "forwardMs": n, "rightMs": n, "downMs": n, "yawRateDegS": n}
                      Keyboard flying: body-frame velocity, sent ~10 Hz while keys are held.
                      The bridge switches PX4 to offboard mode and streams the setpoint. If the
@@ -66,6 +68,15 @@ the MAVLink shell (`param set-default`), which takes effect straight away and is
 saved. On connect it clears any saved values for these parameters once (`param reset`),
 so the defaults apply, and it sets them all again on every connect anyway.
 
+Routes: the app plans and checks a route, then sends "flyRoute" with its points; the bridge
+uploads them to PX4 as one mission and starts it (route.py), so PX4 flies the whole route
+itself, whether or not the app stays open. The status's "route" says which point PX4 is
+flying to ("current" of "total", 0-based) and its state: "flying", "paused" ("pauseRoute":
+PX4 holds; "resumeRoute" carries on), "done" (the last point reached), or "stopped" (another
+command, keyboard flying, or PX4 itself, e.g. a low-battery Return, took over). While a
+route is loaded PX4's Return follows it backwards (RTL_TYPE 2), its legs being clear of the
+buildings; the return path replaces it once the route is over, and landing clears it.
+
 Routes in words: "composeRoute" asks Claude to turn the pilot's text into a step list
 (compose.py); the app looks up the places and builds the route. It works without PX4,
 and only when the bridge has an ANTHROPIC_API_KEY (the status's "ai" says whether).
@@ -87,7 +98,6 @@ import os
 import time
 
 from mavsdk_grpc import System
-from mavsdk_grpc.action import OrbitYawBehavior
 from mavsdk_grpc.geofence import FenceType, GeofenceData, Point, Polygon
 from mavsdk_grpc.offboard import VelocityBodyYawspeed
 from mavsdk_grpc.mission import MissionItem, MissionPlan
@@ -96,6 +106,7 @@ from websockets.asyncio.server import ServerConnection, broadcast, serve
 from websockets.exceptions import ConnectionClosed
 
 import compose
+import route
 
 MAVLINK_URL = os.environ.get("MAVLINK_URL", "udpin://0.0.0.0:14540")
 WS_HOST = os.environ.get("WS_HOST", "0.0.0.0")
@@ -106,9 +117,6 @@ DEFAULT_TAKEOFF_ALT_M = 30.0
 TELEMETRY_TIMEOUT_S = 3.0
 # Keyboard (offboard velocity) limits and timeouts.
 MAX_SPEED_MS = 12.0
-# PX4's Orbit mode: radius limits (MC_ORBIT_RAD_MAX defaults to 1000 m).
-ORBIT_MIN_RADIUS_M = 5.0
-ORBIT_MAX_RADIUS_M = 1000.0
 MAX_CLIMB_MS = 3.0
 MAX_YAW_RATE_DEG_S = 90.0
 OFFBOARD_RATE_HZ = 20.0  # PX4 needs setpoints faster than 2 Hz or it fails safe
@@ -163,6 +171,10 @@ MANAGED_PARAMS = [
 # RTL_TYPE: 0 straight home; 2 back along the uploaded mission (the return path).
 RTL_TYPE_DIRECT = 0
 RTL_TYPE_REVERSE_MISSION = 2
+# A route counts as stopped when PX4 leaves Mission mode, this long after starting it (mode telemetry lags).
+ROUTE_MODE_GRACE_S = 3.0
+# Route states in which PX4 is flying (or holding in) the route: its mission mustn't be replaced.
+ROUTE_ACTIVE = {"flying", "paused"}
 # Flight modes in which the return path mustn't change (PX4 may be flying it).
 RETURN_BUSY_MODES = {"Return", "Mission", "Land"}
 # PX4 values for the choices.
@@ -301,6 +313,9 @@ class Bridge:
         # still held would count as a pilot takeover and cancel PX4's failsafe, so wait for a release.
         self.offboard_blocked = False
         self.resetting = False
+        # The route PX4 is flying as a mission (see "Routes" in the docstring), or None.
+        self.route: dict | None = None
+        self.route_started_at = 0.0
         self.config = load_config()
         # Claude, for routes described in words (None without an API key: the feature is off).
         self.ai = compose.make_client()
@@ -342,6 +357,7 @@ class Bridge:
             ("flight_mode", self.watch_flight_mode),
             ("home", self.watch_home),
             ("shell", self.watch_shell),
+            ("mission_progress", self.watch_mission_progress),
         ]:
             asyncio.create_task(self.keep_watching(name, stream))
 
@@ -462,6 +478,7 @@ class Bridge:
     async def setup_px4(self) -> None:
         """On connect: clear saved values, Return always climbs to its height (no cone), starting high; then the sim config."""
         self.return_alt = None
+        self.route = None  # a fresh PX4 has no mission
         try:
             # Saved values would override the defaults the bridge sets; one save, before anything flies.
             # A few at a time: PX4's console cuts long lines into separate commands.
@@ -557,11 +574,15 @@ class Bridge:
         if self.s["flightMode"] in RETURN_BUSY_MODES:
             log.debug("Return path not changed: PX4 is in %s", self.s["flightMode"])
             return
+        if self.route and self.route["state"] in ROUTE_ACTIVE:
+            log.debug("Return path not changed: PX4 is flying a route")
+            return
         if not points:
-            if self.return_path_points:
+            if self.return_path_points or self.route:
                 await self.set_param("RTL_TYPE", RTL_TYPE_DIRECT)
                 await self.drone.mission.clear_mission()
                 self.return_path_points = 0
+                self.route = None
                 log.info("Return path cleared: PX4 returns straight home")
                 self.broadcast_status()
             return
@@ -580,6 +601,7 @@ class Bridge:
             )
         await self.drone.mission.upload_mission(MissionPlan(items))
         await self.drone.mission.set_current_mission_item(len(items) - 1)
+        self.route = None  # replaced by the return path
         if not self.return_path_points:
             await self.set_param("RTL_TYPE", RTL_TYPE_REVERSE_MISSION)
             log.info("Return path set (%d points): PX4's Return follows it round buildings", len(items))
@@ -629,11 +651,76 @@ class Bridge:
 
     async def watch_in_air(self) -> None:
         async for in_air in self.drone.telemetry.in_air():
+            landed = self.s["inAir"] and not in_air
             self.s["inAir"] = in_air
+            if landed and self.route:
+                # Landed (the route's end, or it was stopped): its mission is no use any more.
+                asyncio.create_task(self.forget_route())
+
+    async def watch_mission_progress(self) -> None:
+        """Which route point PX4 is flying to (see "Routes" in the docstring)."""
+        async for p in self.drone.mission.mission_progress():
+            r = self.route
+            if not r or r["state"] not in ROUTE_ACTIVE or p.total != r["total"]:
+                continue  # not the route's mission (e.g. progress left over from the last one)
+            r["current"] = max(0, min(p.current, p.total))
+            if p.current >= p.total:
+                r["state"] = "done"
+                log.info("Route done")
+            self.broadcast_status()
+
+    async def forget_route(self) -> None:
+        """Clears the route's mission, so PX4's Return goes straight home again (on the ground: PX4 still says Mission)."""
+        self.route = None
+        try:
+            await self.set_param("RTL_TYPE", RTL_TYPE_DIRECT)
+            await self.drone.mission.clear_mission()
+        except Exception as e:  # noqa: BLE001
+            log.warning("Could not clear the route: %s", e)
+        self.return_path_points = 0
+        log.info("Route cleared")
+        self.broadcast_status()
+
+    def stop_route(self, why: str) -> None:
+        """Something else took over from the route: PX4 keeps its mission (for Return) until replaced."""
+        r = self.route
+        if r and r["state"] in ROUTE_ACTIVE:
+            r["state"] = "stopped"
+            log.info("Route stopped (%s) at point %d of %d", why, r["current"] + 1, r["total"])
+            self.broadcast_status()
+
+    async def fly_route(self, msg: dict) -> None:
+        """Uploads the route as a mission and starts it, arming first from the ground."""
+        a = self.drone.action
+        s = self.s
+        points = route.parse_points(msg.get("points"), {"lat": s["lat"], "lon": s["lon"], "inAir": s["inAir"]}, self.config["ceilingM"])
+        if not s["inAir"] and s["armed"] and s["flightMode"] == "Offboard":
+            # Landed while keyboard flying: PX4 won't take a new mode until it's out of offboard.
+            await a.hold()
+            await asyncio.sleep(0.5)
+        await self.drone.mission.set_return_to_launch_after_mission(False)
+        await self.drone.mission.upload_mission(MissionPlan(route.mission_items(points)))
+        self.return_path_points = 0
+        self.route = {"id": str(msg.get("routeId") or ""), "current": 0, "total": len(points), "state": "flying"}
+        self.route_started_at = time.monotonic()
+        self.broadcast_status()
+        try:
+            await self.set_param("RTL_TYPE", RTL_TYPE_REVERSE_MISSION)
+            if not s["armed"]:
+                await a.arm()
+            await self.drone.mission.start_mission()
+        except Exception:
+            await self.forget_route()
+            raise
+        log.info("Route started: %d points", len(points))
 
     async def watch_flight_mode(self) -> None:
         async for mode in self.drone.telemetry.flight_mode():
             self.s["flightMode"] = FLIGHT_MODE_LABELS.get(mode.name, mode.name.replace("_", " ").title())
+            # PX4 left the route on its own (low-battery Return, geofence, another ground station, …).
+            r = self.route
+            if r and r["state"] == "flying" and mode.name != "MISSION" and time.monotonic() - self.route_started_at > ROUTE_MODE_GRACE_S:
+                self.stop_route(f"PX4 switched to {self.s['flightMode']}")
             # PX4 left offboard on its own (failsafe, another ground station, …): stop streaming.
             settled = time.monotonic() - self.offboard_started_at > OFFBOARD_MODE_GRACE_S
             if self.offboard_active and not self.offboard_starting and settled and mode.name != "OFFBOARD":
@@ -668,13 +755,33 @@ class Bridge:
         # Any explicit command takes over from keyboard flying (a deliberate switch, so no block).
         self.offboard_active = False
         self.offboard_blocked = False
-        if action == "takeoff":
+        if action == "pauseRoute":
+            if not (self.route and self.route["state"] == "flying"):
+                raise ValueError("No route to pause")
+            await self.drone.mission.pause_mission()
+            self.route["state"] = "paused"
+            self.broadcast_status()
+            return
+        if action == "resumeRoute":
+            if not (self.route and self.route["state"] == "paused"):
+                raise ValueError("No paused route")
+            await self.drone.mission.start_mission()
+            self.route["state"] = "flying"
+            self.route_started_at = time.monotonic()
+            self.broadcast_status()
+            return
+        # And from a route (a new route replaces it).
+        self.stop_route(action)
+        if action == "flyRoute":
+            await self.fly_route(msg)
+        elif action == "takeoff":
             alt = float(msg.get("altitudeM") or DEFAULT_TAKEOFF_ALT_M)
             alt = max(2.0, min(self.config["ceilingM"], alt))
             await a.set_takeoff_altitude(alt)
-            if not self.s["armed"] and self.s["flightMode"] == "Offboard":
+            if not self.s["armed"] and self.s["flightMode"] in ("Offboard", "Mission"):
                 # Landed while keyboard flying: PX4 won't arm in offboard once the setpoint
-                # stream has stopped ("offboard signal lost"), so switch to Hold first.
+                # stream has stopped ("offboard signal lost"); landed at the end of a route, it
+                # stays in Mission mode and takes off into it. Switch to Hold first.
                 await a.hold()
                 await asyncio.sleep(0.5)
             if not self.s["armed"]:
@@ -705,21 +812,6 @@ class Bridge:
             rel = self.s["relAltM"] if rel is None else max(5.0, min(self.config["ceilingM"], float(rel)))
             # NaN yaw: let PX4 face the direction of travel.
             await a.goto_location(lat, lon, home["altAmslM"] + rel, math.nan)
-        elif action == "orbit":
-            # Circle round a point (PX4's Orbit mode), facing the centre, until another command.
-            # MAVLink's sign convention: a positive radius goes clockwise seen from above.
-            if not self.s["inAir"]:
-                raise ValueError("Take off first")
-            lat, lon = float(msg["lat"]), float(msg["lon"])
-            radius = float(msg["radiusM"])
-            if not ORBIT_MIN_RADIUS_M <= radius <= ORBIT_MAX_RADIUS_M:
-                raise ValueError(f"Orbit radius must be between {ORBIT_MIN_RADIUS_M:.0f} and {ORBIT_MAX_RADIUS_M:.0f} m")
-            speed = max(1.0, min(MAX_SPEED_MS, float(msg.get("speedMs") or self.config["cruiseMs"])))
-            home = self.s["home"] or {"altAmslM": self.s["altAmslM"] - self.s["relAltM"]}
-            rel = msg.get("relAltM")
-            rel = self.s["relAltM"] if rel is None else max(5.0, min(self.config["ceilingM"], float(rel)))
-            signed = radius if msg.get("clockwise", True) else -radius
-            await a.do_orbit(signed, speed, OrbitYawBehavior.HOLD_FRONT_TO_CIRCLE_CENTER, lat, lon, home["altAmslM"] + rel)
         else:
             raise ValueError(f"Unknown action: {action}")
 
@@ -790,6 +882,7 @@ class Bridge:
             await self.drone.offboard.start()
             self.offboard_started_at = time.monotonic()
             self.offboard_active = True
+            self.stop_route("keyboard")
             log.info("Keyboard flying: offboard started")
             asyncio.create_task(self.stream_offboard())
         except Exception as e:  # noqa: BLE001
@@ -838,6 +931,7 @@ class Bridge:
                 "config": self.config,
                 "resetting": self.resetting,
                 "ai": self.ai is not None,
+                "route": self.route,
             }
         )
 

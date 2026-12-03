@@ -1,6 +1,7 @@
 """
 End-to-end test of PX4 + bridge, over the same WebSocket protocol the browser uses:
-check the City of Toronto geofence is loaded, take off, fly forward with keyboard-style
+check the City of Toronto geofence is loaded, fly a planned route as a PX4 mission (take
+off, a stop, a hover, a pause, a circle point, land), take off, fly forward with keyboard-style
 velocity messages, let go (hover, then PX4 Hold), fly to a point, climb into the 120 m
 ceiling (PX4 must switch to Return), crash (motors cut: it must fall and disarm), and
 reset (PX4 restarts: back on the ground at home, geofence uploaded again).
@@ -47,6 +48,7 @@ class Client:
         self.return_alt: float | None = None
         self.config: dict | None = None
         self.ai = False
+        self.route: dict | None = None
         self.acks: dict[str, dict] = {}
         self.states_seen = 0
 
@@ -62,6 +64,7 @@ class Client:
                 self.return_alt = msg.get("returnAltM")
                 self.config = msg.get("config")
                 self.ai = msg.get("ai") is True
+                self.route = msg.get("route")
                 print(f"Status: PX4 {'connected' if msg['px4Connected'] else 'not connected'} ({msg.get('px4Version')})")
             elif msg["type"] == "ack":
                 self.acks[msg["id"]] = msg
@@ -148,6 +151,41 @@ async def main():
             await c.command("land")
             await c.until(lambda: not c.state["inAir"], 240, "initial landing")
             await asyncio.sleep(3)
+
+        # A planned route, flown by PX4 as a mission: take off, a stop 40 m north, hover there,
+        # through a turning point 20 m east of it, and land there. From the ground it must
+        # start with a take-off.
+        lat0, lon0 = c.state["lat"], c.state["lon"]
+        kx = 111_320 * math.cos(math.radians(lat0))
+        stop = (lat0 + 40 / 110_574, lon0)
+        turn = (stop[0], lon0 + 20 / kx)
+        await c.command("flyRoute", expect_refusal=True, routeId="no-takeoff", points=[{"lat": stop[0], "lon": stop[1], "relAltM": 15}])
+        points = [
+            {"lat": lat0, "lon": lon0, "relAltM": 15, "action": "takeoff"},
+            {"lat": stop[0], "lon": stop[1], "relAltM": 15},
+            {"lat": stop[0], "lon": stop[1], "relAltM": 15, "holdS": 3},
+            {"lat": turn[0], "lon": turn[1], "relAltM": 15, "through": True},
+            {"lat": turn[0], "lon": turn[1], "relAltM": 15, "action": "land"},
+        ]
+        await c.command("flyRoute", routeId="test-route", points=points)
+        on_route = lambda: c.route and c.route["id"] == "test-route"
+        await c.until(lambda: on_route() and c.route["current"] >= 1 and c.state["flightMode"] == "Mission", 60, "route take-off")
+        # Pause on the way to the stop: PX4 holds; then carry on.
+        await c.until(lambda: c.state["relAltM"] > 12, 60, "route take-off height")
+        await c.command("pauseRoute")
+        await c.until(lambda: c.route["state"] == "paused" and c.state["flightMode"] == "Hold", 10, "paused route")
+        await c.command("resumeRoute")
+        await c.until(lambda: c.route["state"] == "flying" and c.state["flightMode"] == "Mission", 10, "resumed route")
+        await c.until(lambda: c.route["current"] == 2, 60, "the hover point")
+        print(f"Route: hovering at the stop ({distance_m(*stop, c.state['lat'], c.state['lon']):.1f} m from it)")
+        await c.until(lambda: c.route["current"] >= 3, 10, "the end of the hover")
+        await c.until(lambda: not c.state["inAir"], 120, "route landing")
+        landed = distance_m(*turn, c.state["lat"], c.state["lon"])
+        print(f"Route: landed {landed:.1f} m from its last point, route {c.route}")
+        if landed > ARRIVAL_RADIUS_M:
+            sys.exit("FAIL: the route didn't land where it should")
+        await c.until(lambda: c.route is None, 10, "route cleared after landing")
+        await asyncio.sleep(3)
 
         await c.command("takeoff", altitudeM=TAKEOFF_ALT_M)
         await c.until(lambda: c.state["relAltM"] > TAKEOFF_ALT_M - 2, 60, "takeoff altitude")
