@@ -75,15 +75,15 @@ jobs:
       - name: Start PX4 and bridge
         run: docker compose up -d --no-build
 
-      - name: Wait until PX4 is ready for takeoff
+      - name: Wait until all three PX4s are ready for takeoff
         run: |
           for i in $(seq 1 60); do
-            if docker compose logs px4 | grep -q "Ready for takeoff"; then
-              echo "PX4 ready after ~$((i * 2)) s"; exit 0
+            if [ "$(docker compose logs px4-1 px4-2 px4-3 | grep -c "Ready for takeoff")" -ge 3 ]; then
+              echo "PX4s ready after ~$((i * 2)) s"; exit 0
             fi
             sleep 2
           done
-          echo "PX4 did not become ready in 120 s"; exit 1
+          echo "The PX4s did not become ready in 120 s"; exit 1
 
       - name: Install test tools
         run: |
@@ -94,13 +94,13 @@ jobs:
           EOF
 
       - name: Flight test (direct MAVLink)
-        run: docker run --rm --network container:tdot-px4 -v "$PWD/sim/tools:/tools:ro" tdot/sim-tools python -u /tools/flight_test.py
+        run: docker run --rm --network container:tdot-bridge -v "$PWD/sim/tools:/tools:ro" tdot/sim-tools python -u /tools/flight_test.py
 
       - name: Flight test (through the bridge's WebSocket)
         run: |
           printf 'e2e-password\n' | docker compose exec -T bridge python users.py add e2e-pilot --password-stdin
           printf 'e2e-password\n' | docker compose exec -T bridge python users.py add e2e-viewer --role viewer --password-stdin
-          docker run --rm --network container:tdot-px4 -v "$PWD/sim/tools:/tools:ro" tdot/sim-tools python -u /tools/bridge_test.py
+          docker run --rm --network container:tdot-bridge -v "$PWD/sim/tools:/tools:ro" tdot/sim-tools python -u /tools/bridge_test.py
 
       - name: Logs (on failure)
         if: failure()

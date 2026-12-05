@@ -27,6 +27,12 @@ type Props = {
     status: BridgeStatus
     /** Logged in as a viewer: watch only, no controls. */
     viewer: boolean
+    /** The drone's name, the pilot flying it (null: nobody), and whether that's you. */
+    name: string
+    controller: string | null
+    mine: boolean
+    onClaim: () => void
+    onRelease: () => void
     version: string | null
     url: string
     geofence: GeofenceStatus | null
@@ -124,6 +130,7 @@ export function DronePanel(props: Props) {
 
   let body
   if (p.viewer) body = <ViewerNote flying={flying} />
+  else if (!p.mine) body = <TakeControl {...p} flying={flying} />
   else if (props.crashed) body = <CrashBox resetting={p.busy === 'reset'} error={p.error} onReset={props.onReset} />
   // Free fly / autopilot chosen: stay on that screen from the moment take-off is sent,
   // not only once telemetry reports the drone armed (that lags PX4's answer by a second or two).
@@ -149,11 +156,11 @@ export function DronePanel(props: Props) {
         className="layer-panel__header"
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
-        aria-label={`Drone: ${STATUS_TEXT[p.status]}. ${open ? 'Hide' : 'Show'} the drone controls`}
+        aria-label={`${p.name}: ${STATUS_TEXT[p.status]}. ${open ? 'Hide' : 'Show'} the drone controls`}
       >
         <span className={`drone-panel__status is-${p.status}`}>
           <span className="drone-panel__dot" aria-hidden />
-          {STATUS_TEXT[p.status]}
+          {p.name} · {STATUS_TEXT[p.status]}
           {ready && p.version ? ` · PX4 ${p.version}` : ''}
         </span>
         <span className="layer-panel__chevron" aria-hidden>
@@ -169,6 +176,17 @@ export function DronePanel(props: Props) {
             <div className="drone-panel__error" role="alert">
               {p.error}
             </div>
+          )}
+          {p.mine && (
+            <button
+              type="button"
+              className="drone-panel__release"
+              onClick={p.onRelease}
+              disabled={p.busy !== null}
+              title="Let another pilot fly it. It carries on with whatever it's doing (a route keeps going)."
+            >
+              Give up control of {p.name}
+            </button>
           )}
         </div>
       )}
@@ -199,6 +217,31 @@ function ViewerNote({ flying }: { flying: boolean }) {
   return (
     <div className="drone-panel__hint">
       {flying ? 'The drone is flying. ' : ''}You're logged in as a viewer: you can watch the drone, but not fly it.
+    </div>
+  )
+}
+
+/** A pilot who doesn't have control of this drone: take it, or see who's flying it. */
+function TakeControl(p: Props['px4'] & { flying: boolean }) {
+  if (p.controller)
+    return (
+      <div className="drone-panel__hint">
+        {p.controller} is flying {p.name}. You can watch it; it's yours to fly once they give up control.
+      </div>
+    )
+  return (
+    <div className="drone-panel__choices">
+      <button
+        type="button"
+        className="drone-panel__choice"
+        onClick={p.onClaim}
+        disabled={p.busy !== null || (p.status !== 'connected' && p.status !== 'px4-offline')}
+      >
+        <strong>Take control</strong>
+        <span>
+          {p.flying ? `${p.name} is flying with nobody in control. ` : ''}Only you can fly it until you give up control.
+        </span>
+      </button>
     </div>
   )
 }

@@ -1313,3 +1313,69 @@ body,
 .account .btn {
   flex: none;
 }
+
+/* --- Drone picker -------------------------------------------------------- */
+
+.drone-picker {
+  display: flex;
+  gap: 6px;
+  width: 340px;
+  max-width: calc(100vw - 24px);
+}
+
+.drone-picker__item {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+  background: var(--panel-bg);
+  color: var(--panel-text);
+  font: 12px system-ui, sans-serif;
+  text-align: left;
+  cursor: pointer;
+}
+
+.drone-picker__item:hover {
+  background: rgba(40, 43, 48, 0.92);
+}
+
+.drone-picker__item.is-selected {
+  border-color: rgba(255, 209, 102, 0.7);
+  box-shadow: 0 0 0 1px rgba(255, 209, 102, 0.35);
+}
+
+.drone-picker__name {
+  font-weight: 600;
+}
+
+.drone-picker__state,
+.drone-picker__who {
+  overflow: hidden;
+  color: var(--panel-muted);
+  font-size: 11px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.drone-picker__who.is-mine {
+  color: var(--panel-accent);
+}
+
+.drone-panel__release {
+  align-self: flex-start;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--panel-muted);
+  font: 11px system-ui, sans-serif;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.drone-panel__release:hover:not(:disabled) {
+  color: var(--panel-text);
+}

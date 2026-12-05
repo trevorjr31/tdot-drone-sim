@@ -5,8 +5,10 @@ import { parseSimConfig, type SimConfig } from './simConfig'
 import type { DroneSource, DroneState } from './types'
 
 /**
- * Live drone state from PX4 via the bridge (sim/bridge/bridge.py), over a WebSocket.
- * Reconnects with backoff, so it copes with the bridge or PX4 starting later.
+ * Live drone states from PX4 via the bridge (sim/bridge/bridge.py), over one WebSocket for
+ * all the drones: BridgeConnection is the connection (login, sim config, routes in words),
+ * and each drone is a DroneLink (its state, status, commands). Reconnects with backoff, so
+ * it copes with the bridge or PX4 starting later.
  *
  * The bridge wants a login first. A successful login gives a session token, kept in this
  * browser (SESSION_KEY) and sent again on every (re)connect, so the user logs in once. It
@@ -42,6 +44,8 @@ export type Px4Command =
   | 'flyRoute'
   | 'pauseRoute'
   | 'resumeRoute'
+  | 'claim'
+  | 'release'
 
 export type Px4CommandParams = {
   /** takeoff: height above launch. */
@@ -90,6 +94,23 @@ function parseBridgeUser(u: unknown): BridgeUser | null {
     : null
 }
 
+/** A drone as the bridge's status lists it. */
+type BridgeDrone = {
+  id: number
+  name: string
+  px4Connected: boolean
+  px4Version: string | null
+  geofence?: GeofenceStatus
+  returnAltM?: number | null
+  returnPathPoints?: number
+  route?: unknown
+  /** The pilot flying it (who took control), or null. */
+  controller?: string | null
+}
+
+/** A drone the bridge knows about: id and name. */
+export type DroneInfo = { id: number; name: string }
+
 export type GeofenceStatus = {
   source: string | null
   points: number
@@ -101,19 +122,14 @@ export type GeofenceStatus = {
 type ServerMessage =
   | {
       type: 'status'
-      px4Connected: boolean
-      px4Version: string | null
-      geofence?: GeofenceStatus
-      returnAltM?: number | null
-      returnPathPoints?: number
+      drones: BridgeDrone[]
       config?: unknown
       /** The bridge can ask Claude to plan routes described in words (it has an API key). */
       ai?: boolean
-      route?: unknown
     }
-  | { type: 'state'; state: DroneState }
+  | { type: 'state'; droneId: number; state: DroneState }
   | { type: 'ack'; id: string; ok: boolean; error: string | null; plan?: unknown }
-  | { type: 'notice'; level: string; message: string }
+  | { type: 'notice'; level: string; message: string; droneId?: number }
   | { type: 'auth'; ok: boolean; user?: unknown; token?: string; error?: string }
 
 /** Where the session token is kept (localStorage). */
@@ -140,12 +156,18 @@ export function parseServerMessage(raw: string): ServerMessage | null {
   }
   if (!msg || typeof msg !== 'object' || !('type' in msg)) return null
   const m = msg as Record<string, unknown>
-  if (m.type === 'status' && typeof m.px4Connected === 'boolean') return m as ServerMessage
+  if (m.type === 'status' && Array.isArray(m.drones) && m.drones.every(isBridgeDrone)) return m as ServerMessage
   if (m.type === 'ack' && typeof m.id === 'string' && typeof m.ok === 'boolean') return m as ServerMessage
-  if (m.type === 'state' && isDroneState(m.state)) return m as ServerMessage
+  if (m.type === 'state' && typeof m.droneId === 'number' && isDroneState(m.state)) return m as ServerMessage
   if (m.type === 'notice' && typeof m.message === 'string') return m as ServerMessage
   if (m.type === 'auth' && typeof m.ok === 'boolean') return m as ServerMessage
   return null
+}
+
+function isBridgeDrone(d: unknown): d is BridgeDrone {
+  if (!d || typeof d !== 'object') return false
+  const o = d as Record<string, unknown>
+  return typeof o.id === 'number' && typeof o.name === 'string' && typeof o.px4Connected === 'boolean'
 }
 
 function isDroneState(s: unknown): s is DroneState {
@@ -162,31 +184,42 @@ function isDroneState(s: unknown): s is DroneState {
   )
 }
 
-export class Px4BridgeSource implements DroneSource {
-  readonly name = 'PX4 (live, via bridge)'
+/** Sets of listeners, called with the new value. */
+class Listeners<T> {
+  private readonly set = new Set<(v: T) => void>()
+  add(listener: (v: T) => void) {
+    this.set.add(listener)
+    return () => void this.set.delete(listener)
+  }
+  emit(v: T) {
+    for (const listener of this.set) listener(v)
+  }
+}
+
+/**
+ * The WebSocket to the bridge: logging in, the sim config, routes in words, and passing
+ * each drone's messages to its DroneLink. The status here is the connection's: 'connected'
+ * once logged in (each drone's own status says whether its PX4 is there).
+ */
+export class BridgeConnection {
   readonly url: string
   private ws: WebSocket | null = null
-  private _latest: DroneState | null = null
   private _status: BridgeStatus = 'idle'
-  private _px4Version: string | null = null
-  private _geofence: GeofenceStatus | null = null
-  private _returnAltM: number | null = null
-  private _returnPathPoints = 0
   private _config: SimConfig | null = null
   private _ai = false
-  private _route: BridgeRoute | null = null
+  private _drones: DroneInfo[] = []
   private _user: BridgeUser | null = null
-  private readonly userListeners = new Set<(u: BridgeUser | null) => void>()
+  private readonly links = new Map<number, DroneLink>()
+  readonly statusListeners = new Listeners<BridgeStatus>()
+  private readonly configListeners = new Listeners<SimConfig | null>()
+  private readonly droneListeners = new Listeners<DroneInfo[]>()
+  readonly userListeners = new Listeners<BridgeUser | null>()
+  readonly aiListeners = new Listeners<boolean>()
+  private readonly pending = new Map<string, { resolve: (ack: { plan?: unknown }) => void; reject: (e: Error) => void; timer: number }>()
   /** A login form submission waiting for the bridge's answer. */
   private loginWait: { resolve: () => void; reject: (e: Error) => void } | null = null
   /** The saved session was sent and not answered yet. */
   private resuming = false
-  private readonly routeListeners = new Set<(r: BridgeRoute | null) => void>()
-  private readonly configListeners = new Set<(c: SimConfig | null) => void>()
-  private readonly listeners = new Set<(s: DroneState) => void>()
-  private readonly statusListeners = new Set<(s: BridgeStatus) => void>()
-  private readonly noticeListeners = new Set<(message: string) => void>()
-  private readonly pending = new Map<string, { resolve: (ack: { plan?: unknown }) => void; reject: (e: Error) => void; timer: number }>()
   private wanted = false
   private attempt = 0
   private retryTimer: number | undefined
@@ -195,31 +228,45 @@ export class Px4BridgeSource implements DroneSource {
     this.url = url
   }
 
-  get latest() {
-    return this._latest
-  }
-
   get status() {
     return this._status
   }
 
-  get px4Version() {
-    return this._px4Version
+  onStatus(listener: (s: BridgeStatus) => void) {
+    return this.statusListeners.add(listener)
   }
 
-  /** Height PX4's Return mode climbs to, above home, as last set (null until known). */
-  get returnAltM() {
-    return this._returnAltM
+  /** The drones the bridge has (from its status; empty until then). */
+  get drones() {
+    return this._drones
   }
 
-  /** Points in the return path loaded in PX4 (0: none, PX4 returns straight home). */
-  get returnPathPoints() {
-    return this._returnPathPoints
+  onDrones(listener: (d: DroneInfo[]) => void) {
+    return this.droneListeners.add(listener)
+  }
+
+  /** This drone's link (made on first use, so it can be wired up before the bridge lists it). */
+  drone(id: number): DroneLink {
+    let link = this.links.get(id)
+    if (!link) {
+      link = new DroneLink(this, id)
+      this.links.set(id, link)
+    }
+    return link
   }
 
   /** The bridge can plan routes described in words (it has an Anthropic API key). */
   get ai() {
     return this._ai
+  }
+
+  /** The sim settings the bridge has applied, shared by every drone (null until it reports them). */
+  get config() {
+    return this._config
+  }
+
+  onConfig(listener: (c: SimConfig | null) => void) {
+    return this.configListeners.add(listener)
   }
 
   /** Who the app is logged in as (null until logged in). */
@@ -228,8 +275,7 @@ export class Px4BridgeSource implements DroneSource {
   }
 
   onUser(listener: (u: BridgeUser | null) => void) {
-    this.userListeners.add(listener)
-    return () => void this.userListeners.delete(listener)
+    return this.userListeners.add(listener)
   }
 
   /** Logs in; rejects with the bridge's reason (wrong password, locked, …). */
@@ -250,52 +296,6 @@ export class Px4BridgeSource implements DroneSource {
     this.setUser(null)
   }
 
-  /** The route PX4 is flying (or last flew) as a mission, or null. */
-  get route() {
-    return this._route
-  }
-
-  onRoute(listener: (r: BridgeRoute | null) => void) {
-    this.routeListeners.add(listener)
-    return () => void this.routeListeners.delete(listener)
-  }
-
-  /** The sim settings the bridge has applied (null until it reports them). */
-  get config() {
-    return this._config
-  }
-
-  onConfig(listener: (c: SimConfig | null) => void) {
-    this.configListeners.add(listener)
-    return () => void this.configListeners.delete(listener)
-  }
-
-  /** PX4 geofence state reported by the bridge (City boundary + height ceiling). */
-  get geofence() {
-    return this._geofence
-  }
-
-  subscribe(listener: (s: DroneState) => void) {
-    this.listeners.add(listener)
-    return () => void this.listeners.delete(listener)
-  }
-
-  onStatus(listener: (s: BridgeStatus) => void) {
-    this.statusListeners.add(listener)
-    return () => void this.statusListeners.delete(listener)
-  }
-
-  /** Problems the bridge reports outside a command reply (e.g. keyboard flying refused). */
-  onNotice(listener: (message: string) => void) {
-    this.noticeListeners.add(listener)
-    return () => void this.noticeListeners.delete(listener)
-  }
-
-  /** Keyboard flying: body-frame velocity, fire-and-forget (the bridge streams it to PX4). */
-  sendVelocity(v: VelocityCommand) {
-    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: 'velocity', ...v }))
-  }
-
   /** Start connecting (and keep reconnecting) until disconnect(). */
   connect() {
     if (this.wanted) return
@@ -310,13 +310,8 @@ export class Px4BridgeSource implements DroneSource {
     this.ws?.close()
     this.ws = null
     this.failPending('Disconnected')
-    this._latest = null
+    for (const link of this.links.values()) link.clear()
     this.setStatus('idle')
-  }
-
-  /** Sends a command to PX4; resolves when PX4 accepts it, rejects with PX4's reason otherwise. */
-  async command(action: Px4Command, params: Px4CommandParams = {}): Promise<void> {
-    await this.send(action, params, COMMAND_TIMEOUT_MS, `No reply to "${action}" from PX4`)
   }
 
   /**
@@ -330,7 +325,12 @@ export class Px4BridgeSource implements DroneSource {
     return plan
   }
 
-  private send(action: string, params: object, timeoutMs: number, timeoutMessage: string): Promise<{ plan?: unknown }> {
+  /** Keyboard flying for one drone: fire-and-forget (the bridge streams it to PX4). */
+  sendVelocity(droneId: number, v: VelocityCommand) {
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: 'velocity', droneId, ...v }))
+  }
+
+  send(action: string, params: object, timeoutMs: number, timeoutMessage: string): Promise<{ plan?: unknown }> {
     const ws = this.ws
     if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error('Not connected to the bridge'))
     const id = crypto.randomUUID()
@@ -367,19 +367,17 @@ export class Px4BridgeSource implements DroneSource {
     ws.onmessage = (event) => this.onMessage(String(event.data))
     ws.onclose = (event) => {
       if (this.ws !== ws) return
+      this.ws = null
+      this.resuming = false
+      this.loginWait?.reject(new Error('Connection to the bridge was lost'))
+      this.loginWait = null
       if (event.code === AUTH_CLOSE_CODE && this.wanted) {
         // Logged out, or the session was ended on the bridge: reconnect now (to the login form).
-        this.ws = null
-        this.resuming = false
         this.failPending('Logged out')
         this.open()
         return
       }
-      this.ws = null
-      this.resuming = false
       this.failPending('Connection to the bridge was lost')
-      this.loginWait?.reject(new Error('Connection to the bridge was lost'))
-      this.loginWait = null
       this.scheduleReconnect()
     }
     ws.onerror = () => ws.close()
@@ -403,7 +401,7 @@ export class Px4BridgeSource implements DroneSource {
         this.setUser(user)
         this.loginWait?.resolve()
         this.loginWait = null
-        if (this._status === 'login-needed' || this._status === 'connecting') this.setStatus('px4-offline') // until the status says
+        this.setStatus('connected')
       } else if (this.resuming) {
         // The saved session ran out (or was ended): ask for a login.
         this.resuming = false
@@ -418,28 +416,28 @@ export class Px4BridgeSource implements DroneSource {
     }
     if (!this._user) return // nothing else comes before a login; ignore anything that does
     if (msg.type === 'status') {
-      this._px4Version = msg.px4Version
-      this._geofence = msg.geofence ?? null
-      this._returnAltM = msg.returnAltM ?? null
-      this._returnPathPoints = msg.returnPathPoints ?? 0
-      this._ai = msg.ai === true
-      const route = parseBridgeRoute(msg.route)
-      if (JSON.stringify(route) !== JSON.stringify(this._route)) {
-        this._route = route
-        for (const listener of this.routeListeners) listener(route)
+      if ((msg.ai === true) !== this._ai) {
+        this._ai = msg.ai === true
+        this.aiListeners.emit(this._ai)
       }
       const config = parseSimConfig(msg.config)
       if (JSON.stringify(config) !== JSON.stringify(this._config)) {
         this._config = config
-        for (const listener of this.configListeners) listener(config)
+        this.configListeners.emit(config)
       }
-      this.setStatus(msg.px4Connected ? 'connected' : 'px4-offline')
+      const drones = msg.drones.map((d) => ({ id: d.id, name: d.name }))
+      if (JSON.stringify(drones) !== JSON.stringify(this._drones)) {
+        this._drones = drones
+        this.droneListeners.emit(drones)
+      }
+      const listed = new Set(drones.map((d) => d.id))
+      for (const d of msg.drones) this.drone(d.id).applyStatus(d)
+      for (const [id, link] of this.links) if (!listed.has(id)) link.applyStatus(null)
     } else if (msg.type === 'state') {
-      this._latest = msg.state
-      if (this._status !== 'connected') this.setStatus('connected')
-      for (const listener of this.listeners) listener(msg.state)
+      this.drone(msg.droneId).applyState(msg.state)
     } else if (msg.type === 'notice') {
-      for (const listener of this.noticeListeners) listener(msg.message)
+      if (msg.droneId !== undefined) this.drone(msg.droneId).applyNotice(msg.message)
+      else for (const link of this.links.values()) link.applyNotice(msg.message)
     } else if (msg.type === 'ack') {
       const p = this.pending.get(msg.id)
       if (!p) return
@@ -461,13 +459,185 @@ export class Px4BridgeSource implements DroneSource {
   private setUser(user: BridgeUser | null) {
     if (JSON.stringify(user) === JSON.stringify(this._user)) return
     this._user = user
-    for (const listener of this.userListeners) listener(user)
+    this.userListeners.emit(user)
   }
 
   private setStatus(status: BridgeStatus) {
     if (status === this._status) return
     this._status = status
-    for (const listener of this.statusListeners) listener(status)
+    this.statusListeners.emit(status)
+    for (const link of this.links.values()) link.refreshStatus()
+  }
+}
+
+/**
+ * One drone over the shared connection: its state (a DroneSource for the 3D view), its
+ * status, who controls it, and its commands (sent with its id). Its status is the
+ * connection's until logged in; then 'connected' or 'px4-offline' from its own PX4.
+ */
+export class DroneLink implements DroneSource {
+  readonly id: number
+  private readonly conn: BridgeConnection
+  private _info: BridgeDrone | null = null
+  private _latest: DroneState | null = null
+  private _status: BridgeStatus
+  private _route: BridgeRoute | null = null
+  private readonly listeners = new Listeners<DroneState>()
+  private readonly statusListeners = new Listeners<BridgeStatus>()
+  private readonly routeListeners = new Listeners<BridgeRoute | null>()
+  private readonly controllerListeners = new Listeners<string | null>()
+  private readonly noticeListeners = new Listeners<string>()
+
+  constructor(conn: BridgeConnection, id: number) {
+    this.conn = conn
+    this.id = id
+    this._status = this.computeStatus()
+  }
+
+  get name() {
+    return this._info?.name ?? `Drone ${this.id}`
+  }
+
+  get url() {
+    return this.conn.url
+  }
+
+  get latest() {
+    return this._latest
+  }
+
+  get status() {
+    return this._status
+  }
+
+  get px4Version() {
+    return this._info?.px4Version ?? null
+  }
+
+  /** PX4 geofence state reported by the bridge (City boundary + height ceiling). */
+  get geofence() {
+    return this._info?.geofence ?? null
+  }
+
+  /** Height PX4's Return mode climbs to, above home, as last set (null until known). */
+  get returnAltM() {
+    return this._info?.returnAltM ?? null
+  }
+
+  /** Points in the return path loaded in PX4 (0: none, PX4 returns straight home). */
+  get returnPathPoints() {
+    return this._info?.returnPathPoints ?? 0
+  }
+
+  /** The route PX4 is flying (or last flew) as a mission, or null. */
+  get route() {
+    return this._route
+  }
+
+  /** The pilot flying this drone, or null if nobody has taken control. */
+  get controller() {
+    return this._info?.controller ?? null
+  }
+
+  /** The bridge has this drone (it's in the status). */
+  get known() {
+    return this._info !== null
+  }
+
+  // Shared by every drone: forwarded to the connection.
+  get ai() {
+    return this.conn.ai
+  }
+  get config() {
+    return this.conn.config
+  }
+  get user() {
+    return this.conn.user
+  }
+  onConfig(listener: (c: SimConfig | null) => void) {
+    return this.conn.onConfig(listener)
+  }
+  onUser(listener: (u: BridgeUser | null) => void) {
+    return this.conn.onUser(listener)
+  }
+  composeRoute(text: string, context: ComposeContext) {
+    return this.conn.composeRoute(text, context)
+  }
+
+  subscribe(listener: (s: DroneState) => void) {
+    return this.listeners.add(listener)
+  }
+  onStatus(listener: (s: BridgeStatus) => void) {
+    return this.statusListeners.add(listener)
+  }
+  onRoute(listener: (r: BridgeRoute | null) => void) {
+    return this.routeListeners.add(listener)
+  }
+  onController(listener: (name: string | null) => void) {
+    return this.controllerListeners.add(listener)
+  }
+  /** Problems the bridge reports outside a command reply (e.g. keyboard flying refused). */
+  onNotice(listener: (message: string) => void) {
+    return this.noticeListeners.add(listener)
+  }
+
+  /** Sends a command to this drone; resolves when PX4 accepts it, rejects with the reason otherwise. */
+  async command(action: Px4Command, params: Px4CommandParams = {}): Promise<void> {
+    await this.conn.send(action, { droneId: this.id, ...params }, COMMAND_TIMEOUT_MS, `No reply to "${action}" from PX4`)
+  }
+
+  /** Take control of this drone (pilots only; refused while someone else flies it). */
+  claim() {
+    return this.command('claim')
+  }
+
+  /** Give up control (it keeps doing whatever PX4 is doing). */
+  release() {
+    return this.command('release')
+  }
+
+  /** Keyboard flying: body-frame velocity, fire-and-forget. */
+  sendVelocity(v: VelocityCommand) {
+    this.conn.sendVelocity(this.id, v)
+  }
+
+  // --- from the connection ---
+
+  applyStatus(info: BridgeDrone | null) {
+    const controller = this.controller
+    this._info = info
+    const route = parseBridgeRoute(info?.route)
+    if (JSON.stringify(route) !== JSON.stringify(this._route)) {
+      this._route = route
+      this.routeListeners.emit(route)
+    }
+    if (this.controller !== controller) this.controllerListeners.emit(this.controller)
+    this.refreshStatus()
+  }
+
+  applyState(state: DroneState) {
+    this._latest = state
+    this.listeners.emit(state)
+  }
+
+  applyNotice(message: string) {
+    this.noticeListeners.emit(message)
+  }
+
+  clear() {
+    this._latest = null
+  }
+
+  refreshStatus() {
+    const status = this.computeStatus()
+    if (status === this._status) return
+    this._status = status
+    this.statusListeners.emit(status)
+  }
+
+  private computeStatus(): BridgeStatus {
+    if (this.conn.status !== 'connected') return this.conn.status
+    return this._info?.px4Connected ? 'connected' : 'px4-offline'
   }
 }
 

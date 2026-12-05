@@ -4,7 +4,7 @@ import type { DroneView, FlyToTarget, HudInfo, RoutePreview } from './droneView'
 import { BatteryEstimator, batteryThresholds, type BatteryInfo } from './battery'
 import { DEFAULT_SIM_CONFIG, RETURN_MIN_ALT_M, returnMaxAltM, type SimConfig } from './simConfig'
 import { KeyboardFlight } from './keyboardFlight'
-import { Px4BridgeSource, type BridgeRoute, type BridgeStatus, type BridgeUser, type Px4Command, type Px4CommandParams } from './px4Bridge'
+import { type BridgeRoute, type BridgeStatus, type BridgeUser, type DroneLink, type Px4Command, type Px4CommandParams } from './px4Bridge'
 import type { CrashSite } from './crash'
 import { useCollisions } from './useCollisions'
 import { loadMassingIndex, loadMassingTile, loadPlaces } from '../data/torontoData'
@@ -169,6 +169,12 @@ export type Mission = 'choose' | 'free' | 'route'
 const FREE_FLY_ALT_M = 30
 
 type Options = {
+  /** The drone (over the shared bridge connection). */
+  link: DroneLink
+  /** This is the drone being viewed: its keyboard flying and camera are live. */
+  active: boolean
+  /** Its 3D view (from CesiumViewer; null until the map is ready). */
+  droneView: DroneView | null
   /** Map click picker (from the map API), for "pick on map" fly-to. */
   pickLocation?: MapApi['pickLocation']
   /** Place search by name (the geocoder), for routes described in words. */
@@ -200,12 +206,12 @@ function stopGroups(stops: FlyToTarget[]): FlyToTarget[][] {
 }
 
 /**
- * All drone state for the UI: the PX4 connection (via the bridge), HUD data,
- * PX4 commands, keyboard flying, fly-to, collisions and crash/reset.
+ * All of one drone's state for the UI: its PX4 status (via the bridge), HUD data, PX4
+ * commands, keyboard flying, fly-to, collisions and crash/reset. One per drone (useFleet
+ * holds the connection); only a drone this pilot controls can be flown.
  */
-export function useDrone({ pickLocation, searchPlace }: Options = {}) {
-  const [px4] = useState(() => new Px4BridgeSource())
-  const [droneView, setDroneView] = useState<DroneView | null>(null)
+export function useDrone({ link, active, droneView, pickLocation, searchPlace }: Options) {
+  const px4 = link
   const [hud, setHud] = useState<HudInfo | null>(null)
   const [trailVisible, setTrailVisible] = useState(true)
   const [px4Status, setPx4Status] = useState<BridgeStatus>(px4.status)
@@ -213,6 +219,14 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
   const [user, setUser] = useState<BridgeUser | null>(px4.user)
   useEffect(() => px4.onUser(setUser), [px4])
   const isPilot = user?.role === 'pilot'
+  /** Who's flying this drone (took control on the bridge), and whether it's this pilot. */
+  const [controller, setController] = useState<string | null>(px4.controller)
+  useEffect(() => px4.onController(setController), [px4])
+  const mine = isPilot && !!user && controller === user.name
+  const mineRef = useRef(mine)
+  useEffect(() => {
+    mineRef.current = mine
+  }, [mine])
   const [px4Busy, setPx4Busy] = useState<Px4Command | null>(null)
   const [px4Error, setPx4Error] = useState<string | null>(null)
   const [keysActive, setKeysActive] = useState(false)
@@ -287,19 +301,14 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
     }
   }, [droneView, updateRun])
 
-  // Connect to the bridge (and keep reconnecting) for as long as the app is open.
-  useEffect(() => {
-    px4.connect()
-    return () => px4.disconnect()
-  }, [px4])
   useEffect(() => px4.onStatus(setPx4Status), [px4])
   useEffect(() => px4.onNotice(setPx4Error), [px4])
   useEffect(() => droneView?.setTrailVisible(trailVisible), [droneView, trailVisible])
 
   // Dev only: poke at the drone from the browser console (window.tdot).
   useEffect(() => {
-    if (import.meta.env.DEV) (window as unknown as { tdot: unknown }).tdot = { px4, droneView }
-  }, [px4, droneView])
+    if (import.meta.env.DEV && active) (window as unknown as { tdot: unknown }).tdot = { px4, droneView }
+  }, [px4, droneView, active])
 
   /** Sends a PX4 command; resolves true if PX4 accepted it (errors show in the panel). */
   const px4Command = useCallback(
@@ -398,7 +407,7 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
   /** The return path last sent to PX4: from where, and its points (to skip unchanged ones). */
   const returnPathSent = useRef<{ lat: number; lon: number; sig: string } | null>(null)
   const returnKey =
-    px4Status === 'connected' && isPilot && hud && !crashed && !RETURN_BUSY_MODES.has(hud.state.flightMode)
+    px4Status === 'connected' && mine && hud && !crashed && !RETURN_BUSY_MODES.has(hud.state.flightMode)
       ? `${hud.state.lat.toFixed(4)},${hud.state.lon.toFixed(4)}|${hud.state.home.lat.toFixed(5)},${hud.state.home.lon.toFixed(5)}`
       : null
   /** Sends PX4 a path home round tall buildings, or clears it (on the ground, or no way round). */
@@ -693,7 +702,7 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
     }
   }, [px4])
   // No keyboard while the autopilot flies a planned route (until "Take over controls").
-  const canFly = px4Status === 'connected' && isPilot && !crashed && !autopilot && (hud?.state.inAir ?? false)
+  const canFly = px4Status === 'connected' && mine && active && !crashed && !autopilot && (hud?.state.inAir ?? false)
   useEffect(() => keyboardRef.current?.setEnabled(canFly), [canFly])
   useEffect(() => keyboardRef.current?.setHorizontalSpeed(simConfig.keyboardMs), [simConfig.keyboardMs])
 
@@ -744,6 +753,8 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
   // PX4 the motors are cut so its own physics drops it too.
   const onBuildingHit = useCallback(
     (site: CrashSite) => {
+      // Only the app flying the drone crashes it (and tells PX4); the others see it fall.
+      if (!mineRef.current) return
       keyboardRef.current?.interrupt()
       updateRun(null)
       droneView?.crash(site)
@@ -860,7 +871,6 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
   return {
     /** Drone state for the 3D view (CesiumViewer prop). */
     source: px4,
-    setDroneView,
     droneView,
     hud,
     collision,
@@ -871,6 +881,11 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
       px4: {
         status: px4Status,
         viewer: !!user && !isPilot,
+        name: px4.name,
+        controller,
+        mine,
+        onClaim: () => void px4Command('claim'),
+        onRelease: () => void px4Command('release'),
         version: px4.px4Version,
         url: px4.url,
         busy: px4Busy,
@@ -922,13 +937,9 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
       armed: hud?.state.armed ?? false,
       relAltM: hud?.state.relAltM ?? null,
     },
-    /** Logging in to the bridge (the login screen and Settings → Account). */
-    auth: {
-      status: px4Status,
-      user,
-      login: (name: string, password: string) => px4.login(name, password),
-      logout: () => px4.logout(),
-    },
+    /** Who's flying it, and whether it's this pilot (for the drone picker). */
+    controller,
+    mine,
     trailVisible,
     /** Return home's building-aware height (for Settings). */
     returnPlan,

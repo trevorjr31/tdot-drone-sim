@@ -7,3 +7,9 @@ node_modules
 # Python
 __pycache__/
 *.pyc
+
+# Local mock users and their passwords (sim/dev-users.sh)
+sim/dev-users.sh
+
+# The bridge's saved data: users, sessions, sim config (docker-compose.yml mounts it at /config)
+/data/

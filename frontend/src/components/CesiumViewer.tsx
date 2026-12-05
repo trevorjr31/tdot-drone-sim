@@ -37,10 +37,12 @@ type Props = {
   onLayerStatus?: (layer: LayerId, status: LayerStatus, message?: string) => void
   /** Called once the map can be searched and navigated (and with null when it goes away). */
   onMapReady?: (api: MapApi | null) => void
-  /** Where the drone's state comes from (PX4 via the bridge). */
-  droneSource?: DroneSource
-  /** Called with the drone view once created (and null when it goes away). */
-  onDroneView?: (view: DroneView | null) => void
+  /** The drones (PX4 via the bridge), each drawn with its name over it. */
+  droneSources?: (DroneSource & { id: number })[]
+  /** The drone being viewed: its chase camera drives the view. */
+  activeDroneId?: number
+  /** Called with the drone views once created, in droneSources order (and [] when they go away). */
+  onDroneViews?: (views: DroneView[]) => void
 }
 
 /** Cesium objects behind each toggleable layer, filled in as they finish loading. */
@@ -56,7 +58,15 @@ function applyVisibility(h: LayerHandles, v: LayerVisibility) {
   if (h.boundary) h.boundary.show = v.boundary
 }
 
-export function CesiumViewer({ visibility, onTilesStatus, onLayerStatus, onMapReady, droneSource, onDroneView }: Props) {
+export function CesiumViewer({
+  visibility,
+  onTilesStatus,
+  onLayerStatus,
+  onMapReady,
+  droneSources,
+  activeDroneId,
+  onDroneViews,
+}: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
   const handles = useRef<LayerHandles>({})
   // Keep the latest props without re-running the setup effect (which would rebuild the viewer).
@@ -68,10 +78,18 @@ export function CesiumViewer({ visibility, onTilesStatus, onLayerStatus, onMapRe
   onLayerStatusRef.current = onLayerStatus
   const onMapReadyRef = useRef(onMapReady)
   onMapReadyRef.current = onMapReady
-  const droneSourceRef = useRef(droneSource)
-  droneSourceRef.current = droneSource
-  const onDroneViewRef = useRef(onDroneView)
-  onDroneViewRef.current = onDroneView
+  const droneSourcesRef = useRef(droneSources)
+  droneSourcesRef.current = droneSources
+  const activeDroneRef = useRef(activeDroneId)
+  activeDroneRef.current = activeDroneId
+  const onDroneViewsRef = useRef(onDroneViews)
+  onDroneViewsRef.current = onDroneViews
+  const droneViews = useRef<{ id: number; view: DroneView }[]>([])
+
+  // Only the drone being viewed drives the camera.
+  useEffect(() => {
+    for (const { id, view } of droneViews.current) view.setFollow(id === activeDroneId)
+  }, [activeDroneId])
 
   // Apply toggles whenever they change.
   useEffect(() => applyVisibility(handles.current, visibility), [visibility])
@@ -130,9 +148,17 @@ export function CesiumViewer({ visibility, onTilesStatus, onLayerStatus, onMapRe
     // Search (pins and fly-to destinations) and the drone, whose chase camera takes over
     // from the starting view as soon as there's a drone state to follow.
     const navigator = new PlaceNavigator(viewer)
-    const droneView = droneSourceRef.current ? new DroneView(viewer, droneSourceRef.current) : undefined
+    const sources = droneSourcesRef.current ?? []
+    droneViews.current = sources.map((source) => ({
+      id: source.id,
+      view: new DroneView(viewer, source, {
+        id: source.id,
+        name: () => source.name,
+        follow: source.id === (activeDroneRef.current ?? sources[0]?.id),
+      }),
+    }))
     onMapReadyRef.current?.(navigator)
-    onDroneViewRef.current?.(droneView ?? null)
+    onDroneViewsRef.current?.(droneViews.current.map((d) => d.view))
 
     // Dev only: lets you poke at the scene from the browser console (window.viewer).
     if (import.meta.env.DEV) (window as unknown as { viewer: Viewer }).viewer = viewer
@@ -196,8 +222,9 @@ export function CesiumViewer({ visibility, onTilesStatus, onLayerStatus, onMapRe
     // React StrictMode mounts effects twice in dev, so always clean up.
     return () => {
       onMapReadyRef.current?.(null)
-      onDroneViewRef.current?.(null)
-      droneView?.destroy()
+      onDroneViewsRef.current?.([])
+      for (const { view } of droneViews.current) view.destroy()
+      droneViews.current = []
       uninstallPicking()
       uninstallCollapse()
       if (!viewer.isDestroyed()) viewer.destroy()

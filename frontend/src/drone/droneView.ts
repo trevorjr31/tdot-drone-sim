@@ -153,9 +153,19 @@ export class DroneView {
   private unsubscribeSource: (() => void) | undefined
   private source: DroneSource | undefined
   private destroyed = false
+  /** Prefix for this drone's entity ids (several drones share the scene). */
+  private readonly idPrefix: string
+  /** This drone drives the camera (the one being viewed). */
+  private follow: boolean
 
-  constructor(viewer: Viewer, source: DroneSource) {
+  /**
+   * `id` and `name`: which drone (for entity ids, and a name label over it when there are
+   * several); `follow`: whether its chase camera drives the view (see setFollow).
+   */
+  constructor(viewer: Viewer, source: DroneSource, options: { id?: number; name?: () => string; follow?: boolean } = {}) {
     this.viewer = viewer
+    this.idPrefix = options.id === undefined ? '' : `d${options.id}:`
+    this.follow = options.follow ?? true
     // Mouse: drag rotates around the drone, scroll zooms. No panning away from it.
     const controller = viewer.scene.screenSpaceCameraController
     controller.enableInputs = true
@@ -170,6 +180,7 @@ export class DroneView {
     controller.minimumPickingTerrainDistanceWithInertia = 0
     this.buildModel()
     this.buildOverlays()
+    if (options.name) this.buildNameLabel(options.name)
 
     this.setSource(source)
     this.cleanups.push(viewer.scene.preRender.addEventListener(() => this.onFrame()))
@@ -186,6 +197,17 @@ export class DroneView {
     this.groundPosition = undefined
     if (source.latest) this.buffer.push(source.latest, performance.now())
     this.unsubscribeSource = source.subscribe((s) => this.buffer.push(s, performance.now()))
+  }
+
+  /**
+   * Whether this drone's chase camera drives the view. Only the drone being viewed follows;
+   * switching to another starts its camera behind it.
+   */
+  setFollow(on: boolean) {
+    if (on === this.follow) return
+    this.follow = on
+    this.orbit = null
+    if (!on && !this.viewer.isDestroyed()) this.viewer.camera.lookAtTransform(Matrix4.IDENTITY)
   }
 
   /** ~5 times a second: the interpolated state plus height above ground. */
@@ -242,7 +264,7 @@ export class DroneView {
     this.poseAt = -Infinity
     for (const e of this.previewMarkers) this.viewer.entities.remove(e)
     this.previewMarkers = (preview?.markers ?? []).map((m, i) =>
-      this.viewer.entities.add({ id: `drone-route-stop-${i}`, ...markerGraphics(m.lat, m.lon, m.label, PREVIEW_COLOUR) }),
+      this.viewer.entities.add({ id: this.eid(`drone-route-stop-${i}`), ...markerGraphics(m.lat, m.lon, m.label, PREVIEW_COLOUR) }),
     )
   }
 
@@ -252,7 +274,7 @@ export class DroneView {
   }
 
   setTrailVisible(show: boolean) {
-    const trail = this.others.find((e) => e.id === 'drone-trail')
+    const trail = this.others.find((e) => e.id === this.eid('drone-trail'))
     if (trail) trail.show = show
   }
 
@@ -267,7 +289,7 @@ export class DroneView {
     this.unsubscribeSource?.()
     this.cleanups.forEach((fn) => fn())
     if (!this.viewer.isDestroyed()) {
-      this.viewer.camera.lookAtTransform(Matrix4.IDENTITY) // release the camera
+      if (this.follow) this.viewer.camera.lookAtTransform(Matrix4.IDENTITY) // release the camera
       for (const e of [...this.parts.map((p) => p.entity), ...this.others, ...this.previewMarkers]) this.viewer.entities.remove(e)
     }
     this.hudListeners.clear()
@@ -338,7 +360,7 @@ export class DroneView {
     this.updatePose()
     const state = this.current
     for (const part of this.parts) part.entity.show = this.hasPose
-    for (const e of this.others) if (e.id !== 'drone-trail') e.show = this.hasPose
+    for (const e of this.others) if (e.id !== this.eid('drone-trail')) e.show = this.hasPose
     if (!state) {
       // No data (e.g. PX4 selected but not running): clear the HUD rather than show stale numbers.
       if (now - this.lastHudAt >= HUD_INTERVAL_MS) {
@@ -356,7 +378,7 @@ export class DroneView {
     }
     if (!this.crashSite && state.timeMs < this.lastTrailAt) this.clearTrail() // source restarted
 
-    this.updateCamera(state, dt)
+    if (this.follow) this.updateCamera(state, dt)
 
     if (this.target) {
       const remaining = distanceM(state.lon, state.lat, this.target.lon, this.target.lat)
@@ -562,7 +584,7 @@ export class DroneView {
       orientation: new Quaternion(),
     }
     part.entity = this.viewer.entities.add({
-      id,
+      id: this.eid(id),
       name: 'Drone',
       position: new CallbackPositionProperty(() => this.poseFor() && part.position, false),
       orientation: new CallbackProperty(() => this.poseFor() && part.orientation, false),
@@ -582,7 +604,7 @@ export class DroneView {
     // Flight path.
     this.others.push(
       entities.add({
-        id: 'drone-trail',
+        id: this.eid('drone-trail'),
         polyline: {
           positions: new CallbackProperty(() => this.trail, false),
           width: 3,
@@ -593,7 +615,7 @@ export class DroneView {
     // Dashed line straight down to the ground: shows height at a glance.
     this.others.push(
       entities.add({
-        id: 'drone-altitude-line',
+        id: this.eid('drone-altitude-line'),
         polyline: {
           positions: new CallbackProperty(
             () => (this.poseFor() && this.groundPosition ? [this.dronePosition, this.groundPosition] : []),
@@ -615,7 +637,7 @@ export class DroneView {
     // A planned route: grey markers (see setPreview) and a dashed line along the path it will fly.
     this.others.push(
       entities.add({
-        id: 'drone-route-preview-line',
+        id: this.eid('drone-route-preview-line'),
         polyline: {
           positions: new CallbackProperty(() => (this.poseFor() ? this.previewPath : []), false),
           width: 2,
@@ -626,7 +648,7 @@ export class DroneView {
     // A dot that stays visible from far away, when the model itself is too small to see.
     this.others.push(
       entities.add({
-        id: 'drone-marker',
+        id: this.eid('drone-marker'),
         position: new CallbackPositionProperty(() => this.poseFor() && this.dronePosition, false),
         point: {
           pixelSize: 9,
@@ -635,6 +657,31 @@ export class DroneView {
           outlineWidth: 2,
           disableDepthTestDistance: Number.POSITIVE_INFINITY,
           distanceDisplayCondition: new DistanceDisplayCondition(250, Number.POSITIVE_INFINITY),
+        },
+      }),
+    )
+  }
+
+  private eid(id: string) {
+    return this.idPrefix + id
+  }
+
+  /** The drone's name floating above it, to tell several apart. */
+  private buildNameLabel(name: () => string) {
+    this.others.push(
+      this.viewer.entities.add({
+        id: this.eid('drone-name'),
+        position: new CallbackPositionProperty(() => (this.poseFor() ? this.dronePosition : undefined), false),
+        label: {
+          text: new CallbackProperty(name, false),
+          font: '600 13px system-ui, sans-serif',
+          fillColor: Color.WHITE,
+          outlineColor: Color.BLACK.withAlpha(0.8),
+          outlineWidth: 3,
+          style: LabelStyle.FILL_AND_OUTLINE,
+          verticalOrigin: VerticalOrigin.BOTTOM,
+          pixelOffset: new Cartesian2(0, -28),
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
         },
       }),
     )
@@ -653,7 +700,7 @@ export class DroneView {
     const marker = markerGraphics(0, 0, '', css)
     this.others.push(
       entities.add({
-        id,
+        id: this.eid(id),
         position: new CallbackPositionProperty(() => {
           const t = get()
           return t ? Cartesian3.fromDegrees(t.lon, t.lat) : undefined
@@ -668,7 +715,7 @@ export class DroneView {
         },
       }),
       entities.add({
-        id: `${id}-line`,
+        id: this.eid(`${id}-line`),
         polyline: {
           positions: new CallbackProperty(() => (this.poseFor() && get() ? linePositions() : []), false),
           width: 2,

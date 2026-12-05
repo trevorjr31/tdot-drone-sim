@@ -4,31 +4,56 @@
 #   docker compose logs -f        # watch their output
 #   docker compose down           # stop everything
 
+# Three simulated drones (PX4 SITL), always running, each with its own home. The bridge
+# talks to drone N on UDP 14540 + N - 1 (PX4's instance N - 1).
+x-px4: &px4
+  build:
+    context: ./sim/px4
+    args:
+      PX4_VERSION: v1.16.2
+  image: tdot/px4-sitl:v1.16.2
+  # PX4 only sends MAVLink to localhost, so it shares the bridge's network. The bridge owns
+  # it (not the other way round) so PX4 can restart (Reset after a crash) without taking
+  # the bridge's network down with it.
+  network_mode: "service:bridge"
+  depends_on:
+    - bridge
+  # PX4's interactive console needs a TTY to stay up when detached.
+  stdin_open: true
+  tty: true
+  # Also how Reset works: the bridge asks PX4 to reboot, PX4 exits, Docker starts it again at home.
+  restart: unless-stopped
+
 services:
-  px4:
-    build:
-      context: ./sim/px4
-      args:
-        PX4_VERSION: v1.16.2
-    image: tdot/px4-sitl:v1.16.2
-    container_name: tdot-px4
+  # Homes: Nathan Phillips Square (City Hall), Toronto, ~20 m apart west to east. Altitude
+  # is metres above sea level. Names and the bridge's ports are in the bridge's DRONES.
+  px4-1:
+    <<: *px4
+    container_name: tdot-px4-1
     environment:
       PX4_SIM_MODEL: sihsim_quadx
-      # Home: Nathan Phillips Square (City Hall), Toronto. Altitude is metres above sea level.
+      PX4_INSTANCE: "0"
       PX4_HOME_LAT: "43.65255"
       PX4_HOME_LON: "-79.38330"
       PX4_HOME_ALT: "92"
-    # PX4 only sends MAVLink to localhost, so it shares the bridge's network. The bridge owns
-    # it (not the other way round) so PX4 can restart (Reset after a crash) without taking
-    # the bridge's network down with it.
-    network_mode: "service:bridge"
-    depends_on:
-      - bridge
-    # PX4's interactive console needs a TTY to stay up when detached.
-    stdin_open: true
-    tty: true
-    # Also how Reset works: the bridge asks PX4 to reboot, PX4 exits, Docker starts it again at home.
-    restart: unless-stopped
+  px4-2:
+    <<: *px4
+    container_name: tdot-px4-2
+    environment:
+      PX4_SIM_MODEL: sihsim_quadx
+      PX4_INSTANCE: "1"
+      PX4_HOME_LAT: "43.65255"
+      PX4_HOME_LON: "-79.38305"
+      PX4_HOME_ALT: "92"
+  px4-3:
+    <<: *px4
+    container_name: tdot-px4-3
+    environment:
+      PX4_SIM_MODEL: sihsim_quadx
+      PX4_INSTANCE: "2"
+      PX4_HOME_LAT: "43.65255"
+      PX4_HOME_LON: "-79.38355"
+      PX4_HOME_ALT: "92"
 
   bridge:
     build:
@@ -41,14 +66,17 @@ services:
     # City of Toronto boundary for PX4's geofence, from `npm run data` (read-only).
     volumes:
       - ./frontend/public/data/toronto:/data:ro
-      # Sim config set from the app's Settings (speeds, battery, ceiling…), kept over restarts.
-      - bridge-config:/config
+      # The bridge's saved data, kept over restarts: the sim config set from the app's Settings
+      # (sim-config.json) and the SQLite file with users and sessions (tdot.db). A folder in
+      # the project (git-ignored), so it can be looked at and backed up.
+      - ./data:/config
     environment:
-      MAVLINK_URL: udpin://0.0.0.0:14540
+      # The drones: id:name:MAVLink address, one per PX4 above.
+      DRONES: "1:Drone 1:udpin://0.0.0.0:14540,2:Drone 2:udpin://0.0.0.0:14541,3:Drone 3:udpin://0.0.0.0:14542"
       FENCE_FILE: /data/boundary-fence.geojson
       FENCE_CEILING_M: "120"
       # Defaults for the sim config until it's changed in the app's Settings (then the saved
-      # value in the bridge-config volume wins): geofence ceiling, and minutes of hovering on
+      # value in data/ wins): geofence ceiling, and minutes of hovering on
       # a full battery (more or less with load).
       BATTERY_FLIGHT_MIN: "${BATTERY_FLIGHT_MIN:-20}"
       CONFIG_FILE: /config/sim-config.json
@@ -58,6 +86,3 @@ services:
       # `docker compose up`, or put it in a .env file next to this one (git-ignored).
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
     restart: unless-stopped
-
-volumes:
-  bridge-config:

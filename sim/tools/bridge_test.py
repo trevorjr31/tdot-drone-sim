@@ -1,7 +1,8 @@
 """
 End-to-end test of PX4 + bridge, over the same WebSocket protocol the browser uses:
 log in (nothing before logging in, a wrong password, a viewer can't fly, logging back in
-with the session token), check the City of Toronto geofence is loaded, fly a planned route as a PX4 mission (take
+with the session token), check every configured drone reports (each at its own home), take
+control of one (nothing before that), check the City of Toronto geofence is loaded, fly a planned route as a PX4 mission (take
 off, a stop, a hover, a pause, a circle point, land), take off, fly forward with keyboard-style
 velocity messages, let go (hover, then PX4 Hold), fly to a point, climb into the 120 m
 ceiling (PX4 must switch to Return), crash (motors cut: it must fall and disarm), and
@@ -12,7 +13,7 @@ It logs in as two test users; add them first (the password is the one below):
     printf 'e2e-password\n' | docker compose exec -T bridge python users.py add e2e-pilot --password-stdin
     printf 'e2e-password\n' | docker compose exec -T bridge python users.py add e2e-viewer --role viewer --password-stdin
 
-    docker run --rm --network container:tdot-px4 -v "$PWD/sim/tools:/tools:ro" \
+    docker run --rm --network container:tdot-bridge -v "$PWD/sim/tools:/tools:ro" \
       python:3.12-slim sh -c "pip install -q -r /tools/requirements.txt && python /tools/bridge_test.py"
 """
 
@@ -33,6 +34,8 @@ CEILING_M = 120.0  # bridge's FENCE_CEILING_M
 PILOT = os.environ.get("E2E_PILOT", "e2e-pilot")
 VIEWER = os.environ.get("E2E_VIEWER", "e2e-viewer")
 PASSWORD = os.environ.get("E2E_PASSWORD", "e2e-password")
+# The drone to fly (the others are only checked to be there).
+DRONE_ID = int(os.environ.get("E2E_DRONE", "1"))
 
 
 def distance_m(lat1, lon1, lat2, lon2):
@@ -49,9 +52,14 @@ TORONTO_BOX = {"lat": (43.58, 43.86), "lon": (-79.64, -79.11)}
 
 
 class Client:
-    def __init__(self, ws):
+    def __init__(self, ws, drone_id: int):
         self.ws = ws
+        self.drone_id = drone_id
         self.state: dict | None = None
+        # Latest state of every drone, and the status's list of drones.
+        self.states: dict[int, dict] = {}
+        self.drones: list[dict] = []
+        self.controller: str | None = None
         self.px4_connected = False
         self.geofence: dict | None = None
         self.return_alt: float | None = None
@@ -65,16 +73,23 @@ class Client:
         async for raw in self.ws:
             msg = json.loads(raw)
             if msg["type"] == "state":
-                self.state = msg["state"]
-                self.states_seen += 1
+                self.states[msg["droneId"]] = msg["state"]
+                if msg["droneId"] == self.drone_id:
+                    self.state = msg["state"]
+                    self.states_seen += 1
             elif msg["type"] == "status":
-                self.px4_connected = msg["px4Connected"]
-                self.geofence = msg.get("geofence")
-                self.return_alt = msg.get("returnAltM")
+                self.drones = msg["drones"]
+                d = next(x for x in self.drones if x["id"] == self.drone_id)
+                was = self.px4_connected
+                self.px4_connected = d["px4Connected"]
+                self.geofence = d.get("geofence")
+                self.return_alt = d.get("returnAltM")
+                self.route = d.get("route")
+                self.controller = d.get("controller")
                 self.config = msg.get("config")
                 self.ai = msg.get("ai") is True
-                self.route = msg.get("route")
-                print(f"Status: PX4 {'connected' if msg['px4Connected'] else 'not connected'} ({msg.get('px4Version')})")
+                if was != self.px4_connected:
+                    print(f"Status: {d['name']}: PX4 {'connected' if d['px4Connected'] else 'not connected'} ({d.get('px4Version')})")
             elif msg["type"] == "ack":
                 self.acks[msg["id"]] = msg
             elif msg["type"] == "notice":
@@ -82,7 +97,8 @@ class Client:
 
     async def command(self, action: str, expect_refusal: bool = False, timeout: float = 30, **params):
         cid = str(uuid.uuid4())
-        await self.ws.send(json.dumps({"type": "command", "id": cid, "action": action, **params}))
+        msg = {"type": "command", "id": cid, "action": action, "droneId": self.drone_id, **params}
+        await self.ws.send(json.dumps(msg))
         ack = await self.until(lambda: self.acks.get(cid), timeout, f"ack for {action}")
         if expect_refusal:
             if ack["ok"]:
@@ -136,6 +152,10 @@ async def check_login() -> str:
         ack = await recv_type(ws, "ack")
         if ack["ok"] or "viewer" not in ack["error"]:
             sys.exit(f"FAIL: a viewer's command should be refused: {ack}")
+        await ws.send(json.dumps({"type": "command", "id": "v2", "action": "claim", "droneId": DRONE_ID}))
+        ack = await recv_type(ws, "ack")
+        if ack["ok"]:
+            sys.exit("FAIL: a viewer took control of a drone")
         print(f"Login: refused before login and with a wrong password; {VIEWER} can watch but not fly")
     async with connect(BRIDGE_URL) as ws:
         pilot = await login(ws, type="login", username=PILOT, password=PASSWORD)
@@ -152,10 +172,25 @@ async def main():
         if not resumed["ok"] or resumed["user"]["name"] != PILOT:
             sys.exit(f"FAIL: logging back in with the session token: {resumed}")
         print(f"Login: {PILOT} logged back in with the saved session")
-        c = Client(ws)
+        c = Client(ws, DRONE_ID)
         pump = asyncio.create_task(c.pump())
 
         await c.until(lambda: c.px4_connected and c.state, 90, "PX4 connection and first state")
+
+        # Every drone reports, each at its own home; flying one needs control of it first.
+        await c.until(lambda: c.drones and all(d["px4Connected"] for d in c.drones), 60, "every drone connected")
+        await c.until(lambda: all(d["id"] in c.states for d in c.drones), 10, "a state from every drone")
+        homes = {i: c.states[i]["home"] for i in c.states}
+        for i in homes:
+            for j in homes:
+                if i < j and distance_m(homes[i]["lat"], homes[i]["lon"], homes[j]["lat"], homes[j]["lon"]) < 10:
+                    sys.exit(f"FAIL: drones {i} and {j} have the same home")
+        print(f"Drones: {', '.join(d['name'] for d in c.drones)}, each at its own home")
+        if c.controller:
+            sys.exit(f"FAIL: {c.controller} already controls drone {DRONE_ID} (is the app open?)")
+        await c.command("takeoff", expect_refusal=True, altitudeM=TAKEOFF_ALT_M)
+        await c.command("claim")
+        await c.until(lambda: c.controller == PILOT, 10, "control in the status")
         s = c.state
         in_toronto = TORONTO_BOX["lat"][0] < s["lat"] < TORONTO_BOX["lat"][1] and TORONTO_BOX["lon"][0] < s["lon"] < TORONTO_BOX["lon"][1]
         print(f"State: {s['lat']:.5f}, {s['lon']:.5f}, {s['altAmslM']:.1f} m AMSL, mode {s['flightMode']}, battery {s['battery']:.0%}")
@@ -248,7 +283,7 @@ async def main():
         # Keyboard flying: hold "forward" (W) for 4 s, sending like the browser does (10 Hz).
         start = (c.state["lat"], c.state["lon"])
         for i in range(40):
-            await ws.send(json.dumps({"type": "velocity", "forwardMs": 5, "rightMs": 0, "downMs": 0, "yawRateDegS": 0}))
+            await ws.send(json.dumps({"type": "velocity", "droneId": c.drone_id, "forwardMs": 5, "rightMs": 0, "downMs": 0, "yawRateDegS": 0}))
             if i == 20:
                 # The app updates the return height every few seconds while flying: that must
                 # not interrupt keyboard flying (checked just below: still Offboard and moving).
@@ -271,7 +306,7 @@ async def main():
         # Regression: the app sends a few zero velocities when keys are released. Arriving
         # right after a fly-to, they must not take control back and cancel it.
         for _ in range(5):
-            await ws.send(json.dumps({"type": "velocity", "forwardMs": 0, "rightMs": 0, "downMs": 0, "yawRateDegS": 0}))
+            await ws.send(json.dumps({"type": "velocity", "droneId": c.drone_id, "forwardMs": 0, "rightMs": 0, "downMs": 0, "yawRateDegS": 0}))
             await asyncio.sleep(0.1)
         await c.until(lambda: distance_m(*target, c.state["lat"], c.state["lon"]) < ARRIVAL_RADIUS_M, 60, "arrival at fly-to target")
         print(f"Fly-to: arrived within {distance_m(*target, c.state['lat'], c.state['lon']):.1f} m at {c.state['relAltM']:.0f} m")
@@ -297,7 +332,7 @@ async def main():
         try:
             async with asyncio.timeout(90):
                 while c.state["flightMode"] != "Return":
-                    await ws.send(json.dumps({"type": "velocity", "forwardMs": 0, "rightMs": 0, "downMs": -3, "yawRateDegS": 0}))
+                    await ws.send(json.dumps({"type": "velocity", "droneId": c.drone_id, "forwardMs": 0, "rightMs": 0, "downMs": -3, "yawRateDegS": 0}))
                     max_alt = max(max_alt, c.state["relAltM"])
                     await asyncio.sleep(0.1)
         except TimeoutError:
@@ -325,6 +360,9 @@ async def main():
         await c.until(lambda: c.geofence and c.geofence["uploaded"], 30, "geofence after reset")
         await c.until(lambda: c.return_alt == RETURN_DEFAULT_ALT_M, 30, "safe default return height after reset")
         print(f"Reset: back at home ({distance_m(home['lat'], home['lon'], c.state['lat'], c.state['lon']):.1f} m), disarmed, geofence uploaded")
+
+        await c.command("release")
+        await c.until(lambda: c.controller is None, 10, "control given up in the status")
         print("PASS")
         pump.cancel()
 

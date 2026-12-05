@@ -1,6 +1,7 @@
 """
-The bridge's saved data, in one SQLite file (DB_FILE, in the bridge-config volume): user
-accounts and login sessions for now; route history, templates and schedules later.
+The bridge's saved data, in one SQLite file (DB_FILE: /config/tdot.db, which docker-compose.yml
+mounts from data/ in the project): user accounts and login sessions for now; route
+history, templates and schedules later.
 
 No database server: SQLite is a file and Python's standard library. Only the bridge process
 writes to it, plus the users.py command (run inside the bridge container) for accounts.

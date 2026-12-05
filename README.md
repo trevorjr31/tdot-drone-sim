@@ -38,7 +38,7 @@ PX4's onboard flight logging is off by default (it writes gigabytes per session)
 
 ```bash
 docker compose build         # first time only (PX4: clone + deps + compile; compile ~1 min on an M2)
-docker compose up -d         # start PX4 (home: Nathan Phillips Square) + the bridge
+docker compose up -d         # start the three PX4s (homes: Nathan Phillips Square) + the bridge
 docker compose logs -f       # PX4 and bridge output
 docker compose down          # stop
 ```
@@ -53,14 +53,44 @@ Then open the app and log in: the **Drone** panel's status turns green once it's
 **Take off / Hold / Return / Land** command PX4 while the 3D view and HUD follow its
 telemetry. (The app needs PX4 and the bridge running; there's no offline demo.) The bridge listens on `ws://localhost:8765` (localhost only).
 
-Home position is set with `PX4_HOME_LAT` / `PX4_HOME_LON` / `PX4_HOME_ALT` (metres
-above sea level) in [docker-compose.yml](docker-compose.yml).
+### Three drones
+
+Three simulated drones run all the time, one PX4 container each (`px4-1`, `px4-2`,
+`px4-3`), sharing the bridge's network. Each is its own PX4 instance (`PX4_INSTANCE`):
+MAVLink system ID 1–3 and API port 14540–14542. Each has its own home, set with
+`PX4_HOME_LAT` / `PX4_HOME_LON` / `PX4_HOME_ALT` (metres above sea level) in
+[docker-compose.yml](docker-compose.yml): all three are on Nathan Phillips Square, about
+20 m apart. The bridge's `DRONES` setting lists them (`id:name:MAVLink address`). One idle
+PX4 uses about a fifth of a CPU core.
+
+The bridge runs one controller per drone ([sim/bridge/drone.py](sim/bridge/drone.py)) and
+sends every drone's state to every app. To fly one, a pilot **takes control** of it; then
+only they can command it, until they give it up, become a viewer, or have been
+disconnected for 30 s (a page reload keeps it). A pilot can control several drones at once.
+A drone whose pilot is gone carries on with whatever PX4 is doing (a route keeps going).
+The sim settings are shared by all three.
+
+In the app, the picker above the drone card switches which drone you're looking at: the
+camera, the card and the readouts follow it, and each drone keeps its own planning and
+flight state while you look at another. Each drone has its name floating over it.
+
+### Saved data
+
+The bridge keeps what it saves in `data/` in the project, mounted into its
+container at `/config` and git-ignored: `sim-config.json` (the sim settings) and `tdot.db`
+(SQLite: users and sessions; `tdot.db-wal` and `tdot.db-shm` are SQLite's working files and
+belong with it). It survives restarts and rebuilds; deleting the folder starts afresh (no
+users, default settings). To back up the database in one file while the bridge runs:
+
+```bash
+docker compose exec bridge python -c "import sqlite3; sqlite3.connect('/config/tdot.db').backup(sqlite3.connect('/config/backup.db'))"
+```
 
 ### Login
 
 The app asks for a user name and password before it shows or flies anything. Accounts live
-in the bridge's SQLite file (`/config/tdot.db` in the `bridge-config` volume, next to the sim
-settings; [sim/bridge/store.py](sim/bridge/store.py)) and are managed from the command line,
+in the bridge's SQLite file, `data/tdot.db` next to the sim settings
+([sim/bridge/store.py](sim/bridge/store.py)), and are managed from the command line,
 inside the bridge container. There's no sign-up in the app.
 
 ```bash
@@ -102,8 +132,8 @@ the test drone (and could cut its motors).
 
 ### Sim config
 
-The simulated drone's settings live in the bridge, which saves them (in the
-`bridge-config` Docker volume) and applies them to PX4's parameters whenever PX4
+The simulated drone's settings live in the bridge, which saves them (in
+`data/sim-config.json`) and applies them to PX4's parameters whenever PX4
 (re)connects and whenever they change, even mid-flight. Change them in the app under
 **Settings → Simulation**; they're sent as a `config` command and the bridge checks them
 first (ranges, and battery levels in order). Defaults are PX4's own, apart from the battery
@@ -255,7 +285,9 @@ user accounts, password checks and sessions, and the `users.py` command.)
 Both check home is in Toronto, take off to 20 m and land. `flight_test.py` talks to PX4
 directly over MAVLink; `bridge_test.py` goes through the bridge's WebSocket exactly as the
 browser does: it logs in (a command before logging in and a wrong password are refused, a
-viewer can't fly, the session token logs back in), checks the geofence is loaded and the 20 Hz state rate, flies a route as
+viewer can't fly, the session token logs back in), checks all three drones report from
+their own homes, takes control of drone 1 (`E2E_DRONE` picks another; a command before
+that is refused), checks the geofence is loaded and the 20 Hz state rate, flies a route as
 a mission (take off, a stop, a hover, a pause and resume, a turning point, then land at the
 right spot; a route from the ground without a take-off is refused), flies forward
 with keyboard-style velocity messages, checks the hover and hand-back to Hold, flies to a
@@ -274,18 +306,19 @@ printf 'e2e-password\n' | docker compose exec -T bridge python users.py add e2e-
 ```
 
 ```bash
-docker run --rm --network container:tdot-px4 -v "$PWD/sim/tools:/tools:ro" \
+docker run --rm --network container:tdot-bridge -v "$PWD/sim/tools:/tools:ro" \
   python:3.12-slim sh -c "pip install -q -r /tools/requirements.txt && python /tools/flight_test.py"
 
-docker run --rm --network container:tdot-px4 -v "$PWD/sim/tools:/tools:ro" \
+docker run --rm --network container:tdot-bridge -v "$PWD/sim/tools:/tools:ro" \
   python:3.12-slim sh -c "pip install -q -r /tools/requirements.txt && python /tools/bridge_test.py"
 ```
 
 They use `mavsdk-grpc`, MAVSDK-Python's established API (the plain `mavsdk` package
-switched to a different native API in v4). They run inside PX4's network namespace
-because PX4 only sends MAVLink to localhost by default; the bridge does the same via
-`network_mode: service:px4`. The bridge uses PX4's API link (UDP 14540) and the flight
-test its ground-station link (14550), so both can run at once.
+switched to a different native API in v4). They run inside the bridge's network
+namespace, which the PX4s share (`network_mode: service:bridge`), because PX4 only sends
+MAVLink to localhost by default. The bridge uses each PX4's API link (UDP 14540–14542) and
+the flight test the ground-station link (14550), so both can run at once; with three PX4s
+all sending there, the flight test flies whichever it hears first.
 
 ### How the pieces connect
 
@@ -301,7 +334,8 @@ WebSocket protocol (see [sim/bridge/bridge.py](sim/bridge/bridge.py)):
 | app → bridge | First: `{"type":"login","username":"…","password":"…"}`, or `{"type":"resume","token":"…"}` with a saved session. Nothing else is sent or accepted until one succeeds (60 s, then it closes) |
 | bridge → app | `{"type":"auth","ok":true,"user":{"name","role":"pilot"\|"viewer","expiresAt"},"token"?:"…"}` (`token` on login), or `{"type":"auth","ok":false,"error":"…"}`. Sent again if the role changes |
 | app → bridge | `{"type":"logout"}`: ends the session; the bridge closes with code 4001 (as it does when a session is ended with `users.py`) |
-| bridge → app | `{"type":"status","px4Connected":true,"px4Version":"1.16.2","geofence":{…},"returnAltM":99,"returnPathPoints":4,"config":{…},"ai":true,"route":{"id":"…","current":3,"total":14,"state":"flying"}}` on connect and on change (`config`: the sim settings; `ai`: routes in words are available; `route`: the route PX4 is flying, the point it's flying to and `flying`/`paused`/`done`/`stopped`, or null) |
+| | Drone messages carry `"droneId"`: commands (except `config` and `composeRoute`), keyboard `velocity`, `state` and `notice`. `claim` / `release` take and give up control of a drone; every other drone command needs control of it |
+| bridge → app | `{"type":"status","config":{…},"ai":true,"drones":[{"id":1,"name":"Drone 1","px4Connected":true,"px4Version":"1.16.2","geofence":{…},"returnAltM":99,"returnPathPoints":4,"route":{"id":"…","current":3,"total":14,"state":"flying"},"controller":"alex"},…]}` on connect and on change (`config`: the sim settings, shared; `ai`: routes in words are available; per drone, `route`: the route PX4 is flying, the point it's flying to and `flying`/`paused`/`done`/`stopped`, or null; `controller`: the pilot flying it, or null) |
 | app → bridge | `{"type":"command","id":"…","action":"flyRoute","routeId":"…","points":[{"lat","lon","relAltM","through"?,"holdS"?,"action"?:"takeoff"\|"land"},…]}`: upload the route as a PX4 mission and start it (from the ground it must start with a take-off; it arms); `pauseRoute` / `resumeRoute`: hold, carry on (see [sim/bridge/route.py](sim/bridge/route.py)) |
 | bridge → app | `{"type":"state","state":{…}}` at 20 Hz, same fields as the app's `DroneState` |
 | app → bridge | `{"type":"command","id":"…","action":"composeRoute","text":"…","context":{"inAir":false,"relAltM":0,"plannerAltM":30,"ceilingM":120}}`: a route in words; the ack carries `"plan":{"summary","questions","steps"}`. Works without PX4; refused when the status's `"ai"` is false (no API key) |

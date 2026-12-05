@@ -7,7 +7,10 @@ import { LoginScreen } from './components/LoginScreen'
 import { SimSettings } from './components/SimSettings'
 import { LayerList } from './components/LayerList'
 import { SettingsMenu, SettingsSection } from './components/SettingsMenu'
+import { DronePicker } from './components/DronePicker'
+import type { DroneView } from './drone/droneView'
 import { useDrone } from './drone/useDrone'
+import { useFleet } from './drone/useFleet'
 import { SearchBox } from './components/SearchBox'
 import type { MapApi } from './places/types'
 import { LAYERS, loadVisibility, saveVisibility, type LayerId, type LayerStatus, type LayerVisibility } from './layers/layerState'
@@ -29,7 +32,17 @@ function App() {
     }
   }, [])
 
-  const drone = useDrone({ pickLocation: mapApi?.pickLocation, searchPlace: mapApi?.searchGoogle })
+  // One connection to the bridge; a useDrone per drone slot (each keeps its own planning and
+  // flight state while another is viewed). The panel, HUD and keyboard follow the viewed one.
+  const fleet = useFleet()
+  const [droneViews, setDroneViews] = useState<DroneView[]>([])
+  const map = { pickLocation: mapApi?.pickLocation, searchPlace: mapApi?.searchGoogle }
+  const { links, selectedId } = fleet
+  const d1 = useDrone({ link: links[0], active: selectedId === 1, droneView: droneViews[0] ?? null, ...map })
+  const d2 = useDrone({ link: links[1], active: selectedId === 2, droneView: droneViews[1] ?? null, ...map })
+  const d3 = useDrone({ link: links[2], active: selectedId === 3, droneView: droneViews[2] ?? null, ...map })
+  const slots = [d1, d2, d3]
+  const drone = slots[selectedId - 1] ?? d1
 
   // The search box lives in the drone card's Plan a route step: a chosen place is marked
   // on the map and becomes the route's destination.
@@ -77,20 +90,40 @@ function App() {
         onTilesStatus={setTilesStatus}
         onLayerStatus={onLayerStatus}
         onMapReady={setMapApi}
-        droneSource={drone.source}
-        onDroneView={drone.setDroneView}
+        droneSources={links}
+        activeDroneId={selectedId}
+        onDroneViews={setDroneViews}
       />
       <aside className="sidebar">
+        {fleet.drones.length > 1 && (
+          <DronePicker
+            drones={fleet.drones.map((d) => {
+              const slot = slots[d.id - 1]
+              return {
+                id: d.id,
+                name: d.name,
+                status: slot.panel.px4.status,
+                flightMode: slot.hud?.state.flightMode ?? null,
+                inAir: slot.panel.inAir,
+                battery: slot.hud?.state.battery ?? null,
+                controller: slot.controller,
+                mine: slot.mine,
+              }
+            })}
+            selectedId={selectedId}
+            onSelect={fleet.select}
+          />
+        )}
         <DronePanel {...drone.panel} routeSearch={<SearchBox api={searchApi} />} />
       </aside>
       <SettingsMenu>
-        {drone.auth.user && (
+        {fleet.auth.user && (
           <SettingsSection title="Account">
             <div className="account">
               <span className="account__who">
-                {drone.auth.user.name} <span className="account__role">· {drone.auth.user.role}</span>
+                {fleet.auth.user.name} <span className="account__role">· {fleet.auth.user.role}</span>
               </span>
-              <button type="button" className="btn btn--small" onClick={drone.auth.logout}>
+              <button type="button" className="btn btn--small" onClick={fleet.auth.logout}>
                 Log out
               </button>
             </div>
@@ -131,10 +164,10 @@ function App() {
             config={drone.simConfig}
             onSave={drone.updateSimConfig}
             canSave={
-              drone.auth.user?.role === 'pilot' &&
+              fleet.auth.user?.role === 'pilot' &&
               (drone.panel.px4.status === 'connected' || drone.panel.px4.status === 'px4-offline')
             }
-            lockedReason={drone.auth.user?.role === 'viewer' ? 'Viewers can see these but not change them.' : undefined}
+            lockedReason={fleet.auth.user?.role === 'viewer' ? 'Viewers can see these but not change them.' : undefined}
           />
         </SettingsSection>
         <p className="layer-panel__footer">
@@ -161,7 +194,7 @@ function App() {
         </div>
       )}
       {dataError && <div className="banner banner-bottom">City of Toronto layers unavailable: {dataError}</div>}
-      {drone.auth.status === 'login-needed' && <LoginScreen onLogin={drone.auth.login} />}
+      {fleet.auth.status === 'login-needed' && <LoginScreen onLogin={fleet.auth.login} />}
     </>
   )
 }

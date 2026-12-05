@@ -80,7 +80,9 @@ The drone is PX4, via the bridge: start them with `docker compose up -d` at the 
 can start before or after it; the **Drone** panel shows the connection status. Once
 connected it asks you to **log in** (accounts are added on the bridge, see the main README's
 "Login") and remembers the session in the browser; **Log out** is in Settings → Account. A
-*viewer* sees everything but gets no controls. Override
+*viewer* sees everything but gets no controls. There are three drones: the picker above
+the card switches which one you're viewing (camera, card and readouts follow it), and a
+pilot clicks **Take control** before flying one (see the main README's "Three drones"). Override
 the address with `VITE_BRIDGE_URL`. Telemetry arrives as a
 [`DroneState`](src/drone/types.ts).
 

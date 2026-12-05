@@ -2,9 +2,11 @@
 Smoke test for the PX4 SITL container: connect over MAVLink (MAVSDK), check
 the drone's home is in Toronto, then arm, take off, hover, and land.
 
-Run it inside PX4's network namespace so it sees PX4's UDP traffic on localhost:
+With several drones running, it flies whichever PX4 it hears first on the ground-station
+link (they all send there). Run it inside the bridge's network namespace, which the PX4s
+share, so it sees their UDP traffic on localhost:
 
-    docker run --rm --network container:tdot-px4 -v "$PWD/sim/tools:/tools:ro" \
+    docker run --rm --network container:tdot-bridge -v "$PWD/sim/tools:/tools:ro" \
       python:3.12-slim sh -c "pip install -q -r /tools/requirements.txt && python /tools/flight_test.py"
 
 Uses `mavsdk-grpc`: MAVSDK-Python's long-standing gRPC API, which moved to this
