@@ -49,7 +49,7 @@ def _distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 def _number(p: dict, key: str) -> float:
     v = p.get(key)
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
-        raise ValueError(f"Route point {key} must be a number")
+        raise ValueError(f"Mission point {key} must be a number")
     return float(v)
 
 
@@ -60,32 +60,32 @@ def parse_points(points, drone: dict, ceiling_m: float) -> list[dict]:
     one), a landing only last. Raises ValueError saying what's wrong.
     """
     if not isinstance(points, list) or not points:
-        raise ValueError("A route needs points")
+        raise ValueError("A mission needs points")
     if len(points) > MAX_ROUTE_POINTS:
-        raise ValueError(f"That route has too many points ({len(points)}, at most {MAX_ROUTE_POINTS})")
+        raise ValueError(f"That mission has too many points ({len(points)}, at most {MAX_ROUTE_POINTS})")
     out = []
     last = len(points) - 1
     for i, p in enumerate(points):
         if not isinstance(p, dict):
-            raise ValueError("Bad route point")
+            raise ValueError("Bad mission point")
         lat, lon, alt = _number(p, "lat"), _number(p, "lon"), _number(p, "relAltM")
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
-            raise ValueError("Bad route point")
+            raise ValueError("Bad mission point")
         if _distance_m(drone["lat"], drone["lon"], lat, lon) > MAX_POINT_DISTANCE_M:
-            raise ValueError("A route point is too far from the drone")
+            raise ValueError("A mission point is too far from the drone")
         action = p.get("action")
         if action not in ACTIONS:
-            raise ValueError(f"Unknown route action: {action}")
+            raise ValueError(f"Unknown mission action: {action}")
         if action == "takeoff" and (i != 0 or drone["inAir"]):
-            raise ValueError("A route can only take off at its start, from the ground")
+            raise ValueError("A mission can only take off at its start, from the ground")
         if action == "land" and i != last:
-            raise ValueError("A route can only land at its end")
+            raise ValueError("A mission can only land at its end")
         hold = p.get("holdS")
         hold = None if hold is None else _number(p, "holdS")
         if hold is not None and not 0 < hold <= MAX_HOLD_S:
             raise ValueError(f"A hover must be up to {MAX_HOLD_S:.0f} s")
         if alt > ceiling_m + 0.5:
-            raise ValueError(f"A route point is above the {ceiling_m:.0f} m ceiling")
+            raise ValueError(f"A mission point is above the {ceiling_m:.0f} m ceiling")
         low = TAKEOFF_MIN_ALT_M if action == "takeoff" else 0.0 if action == "land" else ROUTE_MIN_ALT_M
         out.append({
             "lat": lat,
@@ -96,7 +96,7 @@ def parse_points(points, drone: dict, ceiling_m: float) -> list[dict]:
             "action": action,
         })
     if not drone["inAir"] and out[0]["action"] != "takeoff":
-        raise ValueError("Take off first: a route from the ground starts with a take-off")
+        raise ValueError("Take off first: a mission from the ground starts with a take-off")
     return out
 
 

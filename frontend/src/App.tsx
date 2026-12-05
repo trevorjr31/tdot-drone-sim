@@ -61,10 +61,10 @@ function App() {
       : !drone.mine
         ? `Take control of ${viewedName} to fly one of these.`
         : drone.library.autopilot
-          ? `${viewedName} is flying a route: take over first.`
+          ? `${viewedName} is flying a mission: take over first.`
           : null
   const scheduleBlocked = drone.hud?.state.inAir
-    ? `Land ${viewedName} first: a scheduled route takes off from where it is on the ground.`
+    ? `Land ${viewedName} first: a scheduled mission takes off from where it is on the ground.`
     : null
 
   // The search box lives in the drone card's Plan a route step: a chosen place is marked

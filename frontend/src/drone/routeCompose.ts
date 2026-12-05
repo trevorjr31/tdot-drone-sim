@@ -208,7 +208,7 @@ export async function compilePlan(plan: { steps: ComposeStep[] }, start: Compose
     at = { lat: to.lat, lon: to.lon }
   }
 
-  if (!plan.steps.length) problems.push('There are no steps in that route.')
+  if (!plan.steps.length) problems.push('There are no steps in that mission.')
 
   for (const [n, step] of plan.steps.entries()) {
     const which = plan.steps.length > 1 ? `Step ${n + 1}: ` : ''
@@ -297,8 +297,8 @@ export async function compilePlan(plan: { steps: ComposeStep[] }, start: Compose
       case 'height': {
         const h = step.rel_alt_m
         if (h == null || !Number.isFinite(h)) fail('what height?')
-        else if (stops.length) fail("changing height partway through a route isn't supported yet; give one height for the whole route.")
-        else if (h < ROUTE_MIN_ALT_M) fail(`the lowest a route can be flown is ${ROUTE_MIN_ALT_M} m.`)
+        else if (stops.length) fail("changing height partway through a mission isn't supported yet; give one height for the whole mission.")
+        else if (h < ROUTE_MIN_ALT_M) fail(`the lowest a mission can be flown at is ${ROUTE_MIN_ALT_M} m.`)
         else if (h > start.ceilingM) fail(`${Math.round(h)} m is above the ${start.ceilingM} m ceiling.`)
         else altM = h
         break
@@ -330,8 +330,8 @@ export async function compilePlan(plan: { steps: ComposeStep[] }, start: Compose
   }
 
   const real = stops.filter((s) => !s.via).length
-  if (real > ROUTE_MAX_STOPS) problems.push(`That's ${real} stops; a route can have at most ${ROUTE_MAX_STOPS}.`)
-  if (!problems.length && !stops.length && ending !== 'return') problems.push("That route doesn't go anywhere.")
+  if (real > ROUTE_MAX_STOPS) problems.push(`That's ${real} stops; a mission can have at most ${ROUTE_MAX_STOPS}.`)
+  if (!problems.length && !stops.length && ending !== 'return') problems.push("That mission doesn't go anywhere.")
   if (problems.length) return { ok: false, problems }
   return { ok: true, route: { stops, altM, circles, ending, notes } }
 }

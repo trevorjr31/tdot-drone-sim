@@ -95,7 +95,7 @@ class ComposeTest(unittest.TestCase):
         with self.assertRaisesRegex(compose.ComposeError, "no drone 7"):
             run(compose.compose_route(FakeClient(json.dumps(unknown)), "drone 7 go", ctx))
         twice = {**EATON, "routes": [{"drone_id": None, "steps": EATON_STEPS}, {"drone_id": 1, "steps": EATON_STEPS}]}
-        with self.assertRaisesRegex(compose.ComposeError, "two routes"):
+        with self.assertRaisesRegex(compose.ComposeError, "two missions"):
             run(compose.compose_route(FakeClient(json.dumps(twice)), "go", ctx))
 
     def test_no_key(self):

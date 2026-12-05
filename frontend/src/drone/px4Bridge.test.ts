@@ -242,7 +242,7 @@ describe('BridgeConnection drones', () => {
       type: 'ack',
       id: 'cmd-1',
       ok: false,
-      error: 'That route meets Drone 2 about 20 s in.',
+      error: 'That mission meets Drone 2 about 20 s in.',
       traffic: { droneId: 2, atS: 20, waitS: 30 },
     })
     const err = await sent.catch((e: unknown) => e)

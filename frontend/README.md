@@ -59,7 +59,7 @@ so it can later point at a backend instead.
 
 ## Search
 
-The search box lives in the Drone panel's **Plan a route** step (press **/** to focus it
+The search box lives in the Drone panel's **Plan a mission** step (press **/** to focus it
 there). It finds addresses, intersections, landmarks
 and the City's 158 neighbourhoods:
 
@@ -68,7 +68,7 @@ and the City's 158 neighbourhoods:
   Google's terms when using its 3D Tiles), after a short pause or on Enter. Queries are
   pinned to Toronto; results far outside it are dropped, and ones outside the City
   boundary are tagged.
-- A chosen result becomes the route's destination and drops a pin; the camera stays on
+- A chosen result becomes the mission's destination and drops a pin; the camera stays on
   the drone.
 - Saved places live in [src/places/presets.ts](src/places/presets.ts). Most are
   defined by name/address and looked up once per browser; recent searches are remembered.
@@ -89,21 +89,21 @@ the address with `VITE_BRIDGE_URL`. Telemetry arrives as a
 - **Before a flight** the panel shows two choices (the connection status is always visible
   in its header, even when collapsed):
   - **Free fly**: takes off straight away (to 30 m) and goes to the controls.
-  - **Plan a route**: choose a destination (*Pick on map*, or search for a place; a point
+  - **Plan a mission**: choose a destination (*Pick on map*, or search for a place; a point
     picked on the map is named after the building there, with a "Building · height" tag, or
     shown as its coordinates if there's no building or it has no name or address); add
     more stops the same way (up to 8) to visit them in order, reorder them with ↑ or
     remove them with ×. Set the **height** to arrive at, what to do **at the end** (*Hover*
     there, *Land* there, refused if the last stop is on a building, or *Come home*, flown
-    like the Return button) and **Take off**. Or describe the route in words (see the main
-    README's "Routes in words"): it can also hover at stops and circle places. The panel shows
-    the route's **distance and flight time** (at the sim config's speeds, calibrated in the
+    like the Return button) and **Take off**. Or describe the mission in words (see the main
+    README's "Missions in words"): it can also hover at stops and circle places. The panel shows
+    the mission's **distance and flight time** (at the sim config's speeds, calibrated in the
     sim) and its **battery**: what's left at the last stop and back home after flying home
     from there the way Return would (round tall buildings if it has to). Take off is refused if it would get home with less than the critical level
-    (15% by default). The map shows the stops and the path in grey. PX4 flies the whole route itself, as a mission (it carries on
+    (15% by default). The map shows the stops and the path, dashed, in the drone's colour (Drone 1 blue, Drone 2 orange, Drone 3 green, also on its tab in the drone picker). PX4 flies the whole mission itself (it carries on
     if the page closes): the panel shows which stop it's heading for, the distance and time
     to go, **Pause** / **Carry on** (PX4 holds where it is, then resumes), and **Take over
-    controls**, which stops the route (PX4 holds where it is) and switches to the manual
+    controls**, which stops the mission (PX4 holds where it is) and switches to the manual
     controls below. *Back* returns to the choice.
   - **Route safety**: PX4 doesn't know about buildings, so the app checks the straight line
     of each leg against the City massing (a 15 m strip either side) and the panel names the
@@ -124,8 +124,8 @@ the address with `VITE_BRIDGE_URL`. Telemetry arrives as a
   **keyboard flying**: **W/S** (or ↑/↓) forward/back, **A/D** slide, **←/→** (or Q/E)
   turn, **Space/Shift** up/down. The bridge puts PX4 in offboard mode and streams the
   velocity; letting go hovers, and after 3 s idle PX4 is handed back to Hold.
-  **Plan a route** at the bottom opens the route planner in the air: choose the stops
-  and height, then **Fly there** hands over to the autopilot (same route safety; from the
+  **Plan a mission** at the bottom opens the mission planner in the air: choose the stops
+  and height, then **Fly there** hands over to the autopilot (same building checks; from the
   air it never descends before arriving). *Back* returns to the controls.
   **Return** flies home on autopilot (as a PX4 mission) by the shortest safe way: straight, or round buildings
   too tall to fly over, each leg at a height that clears its buildings, then lands. While
@@ -150,8 +150,8 @@ the address with `VITE_BRIDGE_URL`. Telemetry arrives as a
   warnings still appear.
 - The model is a small X-frame quadcopter (front propellers red, back ones light, so the
   heading reads from any angle) whose propellers spin while it's armed and spin down when
-  it disarms or crashes. It's drawn 4× real size so it's visible from the chase camera; a red dot marks
-  it from far away, a dashed line drops to the ground, and a yellow trail shows the path.
+  it disarms or crashes. It's drawn 4× real size so it's visible from the chase camera; a dot in the
+  drone's colour marks it from far away, a dashed line drops to the ground, and a trail in its colour shows the path.
 - **Building collisions**: every state is checked against City massing footprints near the
   drone (tiles load around it; the massing is never drawn on the map). Inside a
   footprint and below its roof (the building's highest point), or within 2.5 m of its wall,
@@ -173,7 +173,7 @@ the address with `VITE_BRIDGE_URL`. Telemetry arrives as a
   load, the low / critical / emergency levels and what PX4 does at critical), the geofence
   ceiling and breach action, and whether Return lands or hovers at home. *Apply* sends them
   to the bridge, which checks, saves and applies them to PX4 straight away (see "Sim config"
-  in the top-level README). Route estimates and battery checks use them.
+  in the top-level README). Mission estimates and battery checks use them.
 
 In dev builds `window.viewer` and `window.tdot` (`{ px4, droneView }`) are available in
 the browser console for debugging.

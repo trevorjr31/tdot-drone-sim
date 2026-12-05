@@ -1,10 +1,10 @@
 # TDot Drone Sim
 
-A drone simulator over a photorealistic 3D Toronto: a React and CesiumJS app showing Google's 3D tiles, flying a PX4 autopilot (SITL, in Docker) through a Python MAVSDK bridge. Fly it with the keyboard, or plan multi-stop routes that go round buildings too tall to cross, with distance, time and battery estimates, using City of Toronto building data. Routes are flown by PX4 itself as missions, so they carry on if the browser closes. They can also be described in words ("fly to the nearest hospital, circle it, then come home"), for one drone or several at once ("drone 1 to Osgoode Hall, drone 2 circles City Hall"): Claude turns the text into steps, and the app plans them. A geofence, a realistic battery and a building-aware Return home keep it safe. Three drones fly at once, each taken over by one pilot, and the bridge keeps them apart: routes that would meet are refused (or start once the way is clear), and in the air one drone gives way to another.
+A drone simulator over a photorealistic 3D Toronto: a React and CesiumJS app showing Google's 3D tiles, flying a PX4 autopilot (SITL, in Docker) through a Python MAVSDK bridge. Fly it with the keyboard, or plan multi-stop missions that go round buildings too tall to cross, with distance, time and battery estimates, using City of Toronto building data. PX4 flies each mission itself, so it carries on if the browser closes. They can also be described in words ("fly to the nearest hospital, circle it, then come home"), for one drone or several at once ("drone 1 to Osgoode Hall, drone 2 circles City Hall"): Claude turns the text into steps, and the app plans them. A geofence, a realistic battery and a building-aware Return home keep it safe. Three drones fly at once, each taken over by one pilot, and the bridge keeps them apart: missions that would meet are refused (or start once the way is clear), and in the air one drone gives way to another.
 
 ![Plan a route over downtown Toronto: recent places in the search, the drone taking off](docs/screenshots/plan-a-route.png)
 
-![The drone flying home (Return) over Nathan Phillips Square, propellers spinning, its yellow trail behind](docs/screenshots/drone-return.png)
+![The drone flying home (Return) over Nathan Phillips Square, propellers spinning, its trail behind](docs/screenshots/drone-return.png)
 
 | Part | What it is | Where |
 |---|---|---|
@@ -67,7 +67,7 @@ The bridge runs one controller per drone ([sim/bridge/drone.py](sim/bridge/drone
 sends every drone's state to every app. To fly one, a pilot **takes control** of it; then
 only they can command it, until they give it up, become a viewer, or have been
 disconnected for 30 s (a page reload keeps it). A pilot can control several drones at once.
-A drone whose pilot is gone carries on with whatever PX4 is doing (a route keeps going).
+A drone whose pilot is gone carries on with whatever PX4 is doing (a mission keeps going).
 The sim settings are shared by all three.
 
 In the app, the picker above the drone card switches which drone you're looking at: the
@@ -80,18 +80,18 @@ The bridge keeps the drones from meeting, whoever is flying them
 ([sim/bridge/traffic.py](sim/bridge/traffic.py)). Apart means 15 m sideways or 10 m in
 height.
 
-- **Before a route**: the bridge works out where the new route will take the drone, second
+- **Before a mission**: the bridge works out where the new mission will take the drone, second
   by second (at the sim settings' speeds), against where the other drones will be (their
-  routes, or where they are). A route that would meet one is refused, saying which drone
+  missions, or where they are). A mission that would meet one is refused, saying which drone
   and when. If waiting would let the other pass, the card offers **Start in 30 s, after
-  Drone 2**: the route then waits (with a countdown, and **Cancel the route**), is checked
+  Drone 2**: the mission then waits (with a countdown, and **Cancel the mission**), is checked
   again and starts. If waiting won't help (a drone hovering on the way), plan it at
   another height. The flight home is never refused.
 - **In the air**: five times a second the bridge looks 6 s ahead. If two drones are heading
   for each other, one **gives way**: it stops and climbs 13 m out of the way (descends,
   near the ceiling). A hovering drone gives way to a moving one, otherwise the one closing
   in, otherwise the higher number. If they'd meet within 2.5 s, the other stops too. Each
-  carries on (its route, its fly-to, or back to where it was) once the other has passed.
+  carries on (its mission, its fly-to, or back to where it was) once the other has passed.
   The card and the picker say when a drone is giving way or stopped, and for which drone.
 - **Keyboard flying** is never moved by the bridge: it won't let you fly towards another
   drone that's close (that part of the input is dropped; sideways and away still work),
@@ -103,7 +103,7 @@ A pilot's own command (Pause, Take over controls, a fly-to) ends a hold straight
 
 The bridge keeps what it saves in `data/` in the project, mounted into its
 container at `/config` and git-ignored: `sim-config.json` (the sim settings) and `tdot.db`
-(SQLite: users and sessions, the route history, saved routes and schedules; `tdot.db-wal` and `tdot.db-shm` are SQLite's working files and
+(SQLite: users and sessions, the mission history, saved missions and schedules; `tdot.db-wal` and `tdot.db-shm` are SQLite's working files and
 belong with it). It survives restarts and rebuilds; deleting the folder starts afresh (no
 users, default settings). To back up the database in one file while the bridge runs:
 
@@ -166,7 +166,7 @@ and failsafes:
 
 | Setting | Default | PX4 parameter |
 | --- | --- | --- |
-| Cruise speed (fly-to, routes, Return) | 5 m/s | `MPC_XY_CRUISE` |
+| Cruise speed (fly-to, missions, Return) | 5 m/s | `MPC_XY_CRUISE` |
 | Climb / descent on autopilot | 3 / 1.5 m/s | `MPC_Z_V_AUTO_UP` / `_DN` (and the `MPC_Z_VEL_MAX_*` limits) |
 | Take-off / landing speed | 1.5 / 0.7 m/s | `MPC_TKO_SPEED` / `MPC_LAND_SPEED` |
 | Keyboard speed | 6 m/s | (the app's keyboard flying) |
@@ -201,11 +201,11 @@ so the boundary is simplified to ~50 points, within about 500 m of the true line
 
 Return goes home the shortest safe way from wherever the drone is: straight if nothing on
 the line is too tall to clear under the ceiling, otherwise round the buildings in the way
-by the same shortest-path search as planned routes (see the frontend README), with each
+by the same shortest-path search as planned missions (see the frontend README), with each
 leg at the height that clears its buildings.
 
 - **The Return button**: the app plans that path and PX4 flies it as a mission, like a
-  planned route (back the way the last route came if there's no other way round), then
+  planned mission (back the way the last mission came if there's no other way round), then
   lands at home, or hovers there if Settings → Simulation says so. Only if there's no way at all does it fall back to
   PX4's own Return, with a warning.
 - **PX4's own returns** (a geofence breach, low battery): PX4's Return normally flies
@@ -241,36 +241,36 @@ that means onto the roof, which the app counts as a crash). PX4 does all of this
 app or no app. The app shows the minutes left in the HUD (estimated from how fast the
 battery is dropping) and warns in the drone panel at each level.
 
-Planned routes are checked before take-off: the app estimates the battery for the route
+Planned missions are checked before take-off: the app estimates the battery for the mission
 and for the flight home from the last stop as Return would fly it (straight, or round
 tall buildings, each leg at its height, then landing), with the same load model at the
-configured speeds, and refuses routes that would get home with less than the critical level. In the
-sim, a short route came within a few percent: it arrived with 67% (62% predicted), and the
+configured speeds, and refuses missions that would get home with less than the critical level. In the
+sim, a short mission came within a few percent: it arrived with 67% (62% predicted), and the
 flight home used 34% (33% predicted). To try the limits, set a short battery under
 Settings → Simulation.
 
-### Routes as PX4 missions
+### Missions flown by PX4
 
-A planned route (and the Return button's flight home) is uploaded to PX4 as one mission
+A planned mission (and the Return button's flight home) is uploaded to PX4 in one go
 and PX4 flies all of it: the take-off, each leg at its height, the climbs and descents
 over the stops, hovers, circles and how it ends (hover there, land there, or the way home
-round tall buildings, then land). The app plans and checks the route, turns it into
+round tall buildings, then land). The app plans and checks the mission, turns it into
 mission points (`flyRoute`) and then only follows PX4's progress (the status's `route`:
-which point it's flying to), so the route carries on if the browser closes, the computer
+which point it's flying to), so the mission carries on if the browser closes, the computer
 sleeps or the link to the app drops. Stops are flown to and stopped at; detour and circle
 points are flown through without stopping (circles stay within ~1.5 m of their radius in
 the sim, at about 60% of the cruise speed); a hover is its own point with a hold time.
 **Pause** in the panel makes PX4 hold where it is, **Carry on** resumes, and **Take over
-controls** (or keyboard flying, or PX4 itself, e.g. a low-battery Return) stops the route.
-While a route is loaded, PX4's own Return follows it backwards (its legs are clear of the
-buildings); the usual return path replaces it once the route is over, and landing clears
+controls** (or keyboard flying, or PX4 itself, e.g. a low-battery Return) stops the mission.
+While a mission is loaded, PX4's own Return follows it backwards (its legs are clear of the
+buildings); the usual return path replaces it once the mission is over, and landing clears
 it. See [sim/bridge/route.py](sim/bridge/route.py).
 
 ### Roof landings (simulated)
 
-A route can end by landing on a roof: choose **Land** under **At the end** with the last stop
+A mission can end by landing on a roof: choose **Land** under **At the end** with the last stop
 on a building. In the sim, PX4 can only land at ground level, and ground level under a
-building is inside it. So the route flies in high enough to clear the building, comes down to
+building is inside it. So the mission flies in high enough to clear the building, comes down to
 4 m above the roof and holds there. 4 m keeps it clear of the crash check, which counts
 anything within 2.5 m of a roof as a hit. The planner says it's a simulated roof landing
 before take-off.
@@ -283,21 +283,21 @@ Once it gets there, the drone counts as landed on that roof:
 - the history records "Done: landed on the roof of … (simulated)";
 - the battery drains as if the drone were idling on the ground.
 
-Anything that moves it ends that: a command (a new route, Return, Land, take over), keyboard
+Anything that moves it ends that: a command (a new mission, Return, Land, take over), keyboard
 flying, PX4 switching mode on its own (a low-battery Return, for example), a landing or a
-reset. A refused command doesn't count. Scheduled routes can end on a roof too. A drone left
+reset. A refused command doesn't count. Scheduled missions can end on a roof too. A drone left
 on a roof isn't where its next scheduled run starts, so that run is skipped.
 
-### Routes in words (Claude)
+### Missions in words (Claude)
 
-**Plan a route** has a **Describe your route** box (shown when the bridge has an API key)
-for routes in words, like "go to the eaton centre, circle around it, go two blocks north and
+**Plan a mission** has a **Describe your mission** box (shown when the bridge has an API key)
+for missions in words, like "go to the eaton centre, circle around it, go two blocks north and
 then land" or "fly to the nearest hospital". The app sends the text to the bridge, which asks Claude (`claude-opus-5-5`, low effort, structured
 output) to turn it into a list of steps: fly to a place (by name, or the nearest of a type),
 move a distance in a direction, circle, height, hover, land, return home. Claude never sees
 the map or gives coordinates; the app looks up the places (the geocoder, or the
 OpenStreetMap place list from `npm run data`), works out the moves and circles, and runs
-the usual route check. If the request is unclear, Claude asks a question instead of guessing (answer it in the box).
+the usual mission check. If the request is unclear, Claude asks a question instead of guessing (answer it in the box).
 The result replaces the planned stops and sets **At the end** (hover, land, come home). A
 circle shows as one stop, centred on the building (or the place's OpenStreetMap outline, for
 a big place like a mall) and clear of it by the route corridor. It's checked and flown as
@@ -307,17 +307,17 @@ A hover waits at its stop for the time asked (it shows as a "Hovers" tag), and a
 ("at 50 m") sets the planner's height. In the sim, "go west 150 m, circle there with a 25 m
 radius, hover for 10 seconds, then come home" flew as asked and landed at home.
 See [sim/bridge/compose.py](sim/bridge/compose.py) (the request and its JSON schema) and
-[frontend/src/drone/routeCompose.ts](frontend/src/drone/routeCompose.ts) (steps → route).
+[frontend/src/drone/routeCompose.ts](frontend/src/drone/routeCompose.ts) (steps → mission).
 
 **Several drones in one sentence.** Claude is told which drones there are and which one
-you're planning from, and answers with a route per drone. A request that names no drone
+you're planning from, and answers with a mission per drone. A request that names no drone
 is for the one you're planning; one that names drones ("drone 1 to Osgoode Hall, drone 2
-fly 100 m west, drone 3 fly 60 m east", "the other two", "all three") gets a route each.
+fly 100 m west, drone 3 fly 60 m east", "the other two", "all three") gets a mission each.
 Each drone's part goes into its own planner, checked against the buildings as usual (open
 that drone in the picker to see or change it), and a **Plan for N drones** card lists them
 with distance and time. **Start all** takes control of the free drones and starts them one
 after another, each high enough for its destination. The bridge checks each against the
-routes already started (see "Keeping the drones apart"): one that would meet another waits
+missions already started (see "Keeping the drones apart"): one that would meet another waits
 the time the bridge suggests, and the card says so ("Starts in 20 s, to let another drone
 pass"). A drone another pilot is flying is skipped. In the sim, the example above started
 drone 1 straight away and drones 2 and 3 after 20 s and 1 min, and they never needed to
@@ -339,63 +339,63 @@ The bridge's unit tests for it use a fake client, no key needed:
 docker run --rm --entrypoint python tdot/px4-bridge:dev -m unittest compose_test plans_test route_test schedule_test store_test traffic_test -v
 ```
 
-(`route_test` checks the route points the bridge accepts for missions; `store_test` the
-user accounts, password checks and sessions, the route history, saved routes and schedules, and the
-`users.py` command; `plans_test` the route plans they keep; `schedule_test` when scheduled
-routes fly, through the clock changes, and the checks before each one.)
+(`route_test` checks the mission points the bridge accepts; `store_test` the
+user accounts, password checks and sessions, the mission history, saved missions and schedules, and the
+`users.py` command; `plans_test` the mission plans they keep; `schedule_test` when scheduled
+missions fly, through the clock changes, and the checks before each one.)
 
-### Route history and saved routes
+### Mission history and saved missions
 
-The **Saved routes & history** card (under the drone panel) lists every route flown and
-the routes saved by name, kept by the bridge in `tdot.db`, so everyone logged in sees the
+The **Missions & history** card (under the drone panel) lists every mission flown and
+the missions saved by name, kept by the bridge in `tdot.db`, so everyone logged in sees the
 same lists.
 
-- **History**: each route and flight home, newest first: when, which drone, who flew it,
+- **History**: each mission and flight home, newest first: when, which drone, who flew it,
   its stops and how it ended ("Done", "Stopped: landed by the pilot", "Stopped: keyboard
-  flying took over", "Interrupted" if the bridge restarted mid-route), the distance flown
-  and the battery used. The bridge opens a run when PX4 accepts a route and closes it when
-  the route ends, however that happens.
-- **Fly again** loads a past route into the viewed drone's planner, and **Load into …**
-  does the same for a saved route. Check it and press **Take off** as usual.
-- **Save the route planned for …** (or **Save…** on a past route) names it. A name that's
+  flying took over", "Interrupted" if the bridge restarted mid-mission), the distance flown
+  and the battery used. The bridge opens a run when PX4 accepts a mission and closes it when
+  the mission ends, however that happens.
+- **Fly again** loads a past mission into the viewed drone's planner, and **Load into …**
+  does the same for a saved mission. Check it and press **Take off** as usual.
+- **Save the mission planned for …** (or **Save…** on a past mission) names it. A name that's
   taken asks to replace it. **Delete…** asks first.
 
-Both keep the route's plan, not PX4's mission points: the stops with their names, hovers
+Both keep the mission's plan, not PX4's mission points: the stops with their names, hovers
 and circles, how it ends, the height and the words it was described in. The mission
 depends on where the drone starts (its take-off, each leg's height over the buildings),
-so a route loaded again is planned and checked afresh from the drone it's loaded into,
+so a mission loaded again is planned and checked afresh from the drone it's loaded into,
 which may be a different drone, somewhere else. Viewers can read both lists; only pilots
-can fly, save or delete. A route started without a plan (an older app, the smoke tests)
+can fly, save or delete. A mission started without a plan (an older app, the smoke tests)
 is kept as its stopping points, named "Point 1", "Point 2", …. See
 [sim/bridge/plans.py](sim/bridge/plans.py), [sim/bridge/store.py](sim/bridge/store.py)
 and [frontend/src/components/RouteLibrary.tsx](frontend/src/components/RouteLibrary.tsx).
 
-### Scheduled routes
+### Scheduled missions
 
-A route can be flown at set times by the bridge, with nobody watching: once on a date, every
+A mission can be flown at set times by the bridge, with nobody watching: once on a date, every
 day, on weekdays, at weekends or on chosen days, at a time in Toronto time (`SCHEDULE_TZ`).
-Plan the route for a drone on the ground (or load a saved one), then in the **Saved routes &
+Plan the mission for a drone on the ground (or load a saved one), then in the **Missions &
 history** card press **Schedule it…**, name it and choose when. The **Scheduled** tab lists
 the schedules: when each flies next, how the last run went and the battery it needs, with
 **Fly it now** (the same checks, straight away; the next time stays as it was), **Pause** /
 **Resume** and **Delete…**.
 
-The bridge has no building data to plan with, so the app works out the route's mission
+The bridge has no building data to plan with, so the app works out the mission's PX4
 points when you schedule it, from where the drone is then, with the usual checks (buildings,
 ceiling, battery; a roof landing is simulated as above). The bridge keeps them and flies those. Before each run
 it checks that:
 
 - PX4 is up and the drone isn't being reset;
-- the drone is on the ground and disarmed, within 10 m of where the route starts;
-- no route is flying or waiting, and nobody is flying it with the keyboard;
+- the drone is on the ground and disarmed, within 10 m of where the mission starts;
+- no mission is flying or waiting, and nobody is flying it with the keyboard;
 - nobody but the pilot who scheduled it has control;
-- the battery covers the route, the way home and the reserve.
+- the battery covers the mission, the way home and the reserve.
 
-If one fails, or the route would meet another drone and waiting the time the bridge suggests
+If one fails, or the mission would meet another drone and waiting the time the bridge suggests
 won't clear it, the run is skipped and goes in the history with why (for example "Skipped:
 not enough battery (35%, it needs 40%)"). A run the bridge missed by over 5 minutes because
-it wasn't running is skipped too, not flown late. Routes it starts are in the history with
-the schedule's name. A pilot can take control of a drone flying a scheduled route as usual.
+it wasn't running is skipped too, not flown late. Missions it starts are in the history with
+the schedule's name. A pilot can take control of a drone flying a scheduled mission as usual.
 See [sim/bridge/schedule.py](sim/bridge/schedule.py).
 
 ### Smoke tests
@@ -405,25 +405,25 @@ directly over MAVLink; `bridge_test.py` goes through the bridge's WebSocket exac
 browser does: it logs in (a command before logging in and a wrong password are refused, a
 viewer can't fly, the session token logs back in), checks all three drones report from
 their own homes, takes control of drone 1 (`E2E_DRONE` picks another; a command before
-that is refused), checks the geofence is loaded and the 20 Hz state rate, flies a route as
-a mission (take off, a stop, a hover, a pause and resume, a turning point, then land at the
-right spot; a route from the ground without a take-off is refused), checks the route's
+that is refused), checks the geofence is loaded and the 20 Hz state rate, flies a mission in
+PX4 (take off, a stop, a hover, a pause and resume, a turning point, then land at the
+right spot; a mission from the ground without a take-off is refused), checks the mission's
 entry in the history (who, which drone, done, distance, battery) and saves, replaces,
-lists and deletes a saved route (a viewer can read the history but not save), schedules a
-route from where the drone is and flies it now (skipped with too little battery, then flown;
+lists and deletes a saved mission (a viewer can read the history but not save), schedules a
+mission from where the drone is and flies it now (skipped with too little battery, then flown;
 both in the history), "lands" on a roof (it holds just above it, reported as on the roof
 until Land, which a refused command doesn't change), flies forward
 with keyboard-style velocity messages, checks the hover and hand-back to Hold, flies to a
 point 60 m north, sets a return height and checks Return climbs to it before heading home,
 checks bad sim settings are refused and a good one is saved and reported,
-asks for a route in words (refused without an API key; with one, checks Claude plans it, and gives a route each to two drones named in one sentence),
+asks for a mission in words (refused without an API key; with one, checks Claude plans it, and gives a mission each to two drones named in one sentence),
 climbs into the 120 m ceiling and checks PX4 switches to Return, then crashes (motors cut:
 it must fall and disarm) and resets (back at home, geofence re-uploaded, return height back
 to the safe default):
 
-`traffic_flight_test.py` uses drones 2 and 3 (drone 1 is left alone): a route through a
-hovering drone is refused (waiting won't help) and flown 20 m higher; a route that meets
-another drone's route is refused with a wait, then waits and flies; and two drones sent
+`traffic_flight_test.py` uses drones 2 and 3 (drone 1 is left alone): a mission through a
+hovering drone is refused (waiting won't help) and flown 20 m higher; a mission that meets
+another drone's mission is refused with a wait, then waits and flies; and two drones sent
 straight at each other at the same height: one gives way, they never get close, and both
 arrive. It resets both at the end.
 

@@ -224,7 +224,7 @@ describe('compilePlan', () => {
     )
     expect(result).toEqual({
       ok: false,
-      problems: ["Step 2: changing height partway through a route isn't supported yet; give one height for the whole route."],
+      problems: ["Step 2: changing height partway through a mission isn't supported yet; give one height for the whole mission."],
     })
   })
 
@@ -238,7 +238,7 @@ describe('compilePlan', () => {
     expect(after.ok).toBe(false)
     const many = Array.from({ length: 9 }, () => step('move', { direction: 'north', distance: 50, unit: 'm' }))
     const tooMany = await compilePlan(plan(...many), START, lookups())
-    expect(tooMany).toEqual({ ok: false, problems: ["That's 9 stops; a route can have at most 8."] })
+    expect(tooMany).toEqual({ ok: false, problems: ["That's 9 stops; a mission can have at most 8."] })
   })
 
   it('refuses circles too big to size automatically, and absurd moves', async () => {

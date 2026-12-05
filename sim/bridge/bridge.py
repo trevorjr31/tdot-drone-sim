@@ -595,7 +595,7 @@ class Bridge:
             self.store.schedule_ran(sc["id"], due, "skipped", reason, now, advance=not by_hand)
             log.info("Scheduled route %r on %s skipped: %s", sc["name"], name, reason)
             if drone:
-                self.broadcast_notice(drone.id, f"Scheduled route “{sc['name']}” skipped: {reason}")
+                self.broadcast_notice(drone.id, f"Scheduled mission “{sc['name']}” skipped: {reason}")
             return "skipped", reason
         self.store.schedule_ran(sc["id"], due, "started", note, now, advance=not by_hand)
         log.info("Scheduled route %r started on %s%s%s", sc["name"], name, " by hand" if by_hand else "", f" ({note})" if note else "")
@@ -609,13 +609,13 @@ class Bridge:
         if not drone.have_position:
             raise ValueError(f"No position for {drone.name} yet")
         if s["inAir"]:
-            raise ValueError(f"Land {drone.name} first: a scheduled route starts from where it's on the ground")
+            raise ValueError(f"Land {drone.name} first: a scheduled mission starts from where it's on the ground")
         plan = plans.clean_plan(msg.get("plan"))
         if plan["kind"] != "route":
-            raise ValueError("Only a planned route can be scheduled")
+            raise ValueError("Only a planned mission can be scheduled")
         points = route.parse_points(msg.get("points"), {"lat": s["lat"], "lon": s["lon"], "inAir": False}, self.config["ceilingM"])
         if points[0]["action"] != "takeoff" or schedule.distance_m(s["lat"], s["lon"], points[0]["lat"], points[0]["lon"]) > schedule.START_RADIUS_M:
-            raise ValueError("A scheduled route must take off from where the drone is")
+            raise ValueError("A scheduled mission must take off from where the drone is")
         need = msg.get("batteryNeeded")
         if isinstance(need, bool) or not isinstance(need, (int, float)) or not 0 < need <= 1:
             raise ValueError("batteryNeeded must be over 0 and at most 1")
@@ -683,7 +683,7 @@ class Bridge:
             elif action == "saveTemplate":
                 plan = plans.clean_plan(msg.get("plan"))
                 if plan["kind"] != "route":
-                    raise ValueError("Only a planned route can be saved")
+                    raise ValueError("Only a planned mission can be saved")
                 user = self.sessions[ws]["user"]["name"]
                 reply["template"] = self.store.save_template(msg.get("name"), plan, user, msg.get("replace") is True)
                 log.info("Saved route %r (%s) by %s", reply["template"]["name"], ", ".join(plans.stop_names(plan)), user)

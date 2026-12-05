@@ -78,7 +78,7 @@ class PreflightTest(unittest.TestCase):
             ({"inAir": True}, "flying"),
             ({"busy": "a route was flying"}, "a route was flying"),
             ({"controller": "bob"}, "bob had control"),
-            ({"at": (43.6530, -79.3833)}, "wasn't where the route starts (48 m away)"),
+            ({"at": (43.6530, -79.3833)}, "wasn't where the mission starts (48 m away)"),
             ({"battery": 0.35}, "not enough battery (35%, it needs 40%)"),
         ]
         for change, why in cases:

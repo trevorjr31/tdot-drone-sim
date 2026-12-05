@@ -36,7 +36,7 @@ STOP_REASONS = {
     "goto": "the pilot flew it elsewhere",
     "takeoff": "the pilot took off again",
     "keyboard": "keyboard flying took over",
-    "flyRoute": "another route replaced it",
+    "flyRoute": "another mission replaced it",
     "crash": "it hit a building",
     "reset": "it was reset",
     "arm": "the pilot armed it",
@@ -59,7 +59,7 @@ class TrafficConflict(ValueError):
             if wait_s is not None
             else "Waiting won't help: plan it at another height or another way."
         )
-        super().__init__(f"That route meets {other_name} about {_duration(at_s)} in. {advice}")
+        super().__init__(f"That mission meets {other_name} about {_duration(at_s)} in. {advice}")
 
     def detail(self) -> dict:
         return {"droneId": self.other_id, "atS": round(self.at_s), "waitS": self.wait_s}
@@ -664,7 +664,7 @@ class Drone:
         except Exception as e:  # noqa: BLE001
             r["state"] = "stopped"
             self.log.warning("Waiting route not started: %s", e)
-            self.hub.broadcast_notice(self.id, f"The route didn't start: {e}")
+            self.hub.broadcast_notice(self.id, f"The mission didn't start: {e}")
             self.hub.broadcast_status()
             if self.route_schedule:  # a scheduled run that never started: skipped, in the history
                 try:
@@ -702,7 +702,7 @@ class Drone:
 
     def open_run(self, plan: dict, user: str) -> None:
         """A route started: its history row (still open: how it went comes later)."""
-        self.close_run("stopped", "another route replaced it")
+        self.close_run("stopped", "another mission replaced it")
         try:
             run_id = self.hub.store.start_run(self.id, self.name, user, plan, self.s["battery"], self.route_schedule)
         except Exception as e:  # noqa: BLE001 - flying matters more than the record
@@ -731,9 +731,9 @@ class Drone:
         r = self.route
         busy = None
         if r and r["state"] in ROUTE_ACTIVE:
-            busy = "another route was flying"
+            busy = "another mission was flying"
         elif r and r["state"] == "waiting":
-            busy = "another route was waiting to start"
+            busy = "another mission was waiting to start"
         elif self.offboard_active:
             busy = "it was being flown with the keyboard"
         s = self.s
@@ -796,19 +796,19 @@ class Drone:
             self.goto_target = None
         if action == "pauseRoute":
             if not (self.route and self.route["state"] == "flying"):
-                raise ValueError("No route to pause")
+                raise ValueError("No mission to pause")
             await self.px4.mission.pause_mission()
             self.route["state"] = "paused"
             self.hub.broadcast_status()
             return
         if action == "cancelRoute":
             if not (self.route and self.route["state"] == "waiting"):
-                raise ValueError("No route waiting to start")
+                raise ValueError("No mission waiting to start")
             self.stop_route("cancelled")
             return
         if action == "resumeRoute":
             if not (self.route and self.route["state"] == "paused"):
-                raise ValueError("No paused route")
+                raise ValueError("No paused mission")
             await self.px4.mission.start_mission()
             self.route["state"] = "flying"
             self.route_started_at = time.monotonic()

@@ -65,7 +65,7 @@ export function FleetPlan({ plan, items, onSelect, onStartAll, onCancel, onClose
               {plan.starting ? 'Starting…' : `Start all ${items.length}`}
             </button>
             <div className="drone-panel__hint">
-              Takes control of the free drones and starts them in turn. One whose route would meet another&rsquo;s waits until
+              Takes control of the free drones and starts them in turn. One whose path would meet another&rsquo;s waits until
               the way is clear.
             </div>
             <button type="button" className="btn btn--block" onClick={onCancel} disabled={plan.starting}>

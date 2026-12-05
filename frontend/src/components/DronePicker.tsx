@@ -1,3 +1,5 @@
+import type { CSSProperties } from 'react'
+import { droneColour } from '../drone/droneColours'
 import type { BridgeStatus } from '../drone/px4Bridge'
 
 export type DronePickerItem = {
@@ -37,6 +39,7 @@ export function DronePicker({ drones, selectedId, onSelect }: Props) {
           className={`drone-picker__item${d.id === selectedId ? ' is-selected' : ''}`}
           aria-pressed={d.id === selectedId}
           onClick={() => onSelect(d.id)}
+          style={{ '--drone-colour': droneColour(d.id) } as CSSProperties}
           title={`View ${d.name}${d.traffic ? ` (${trafficText(d, drones)})` : ''}`}
         >
           <span className={`drone-picker__name drone-panel__status is-${d.status}`}>

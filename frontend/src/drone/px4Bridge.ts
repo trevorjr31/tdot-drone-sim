@@ -427,7 +427,7 @@ export class BridgeConnection {
   async composeRoute(text: string, context: ComposeContext): Promise<ComposePlan> {
     const ack = await this.send('composeRoute', { text, context }, COMPOSE_TIMEOUT_MS, 'Claude took too long to answer')
     const plan = parseComposePlan(ack.plan)
-    if (!plan) throw new Error("Claude's answer wasn't a route")
+    if (!plan) throw new Error("Claude's answer wasn't a mission")
     return plan
   }
 

@@ -153,9 +153,9 @@ export function RouteLibrary(p: Props) {
     )
 
   return (
-    <section className={`layer-panel route-library${p.open ? '' : ' is-collapsed'}`} aria-label="Saved routes and history">
+    <section className={`layer-panel route-library${p.open ? '' : ' is-collapsed'}`} aria-label="Missions">
       <button type="button" className="layer-panel__header" onClick={p.onToggle} aria-expanded={p.open}>
-        <span>Saved routes &amp; history</span>
+        <span>Missions &amp; history</span>
         <span className="layer-panel__chevron" aria-hidden>
           {p.open ? '▾' : '▸'}
         </span>
@@ -165,7 +165,7 @@ export function RouteLibrary(p: Props) {
           {p.canEdit && p.planned && !draft && !scheduling && (
             <div className="route-library__row">
               <button type="button" className="btn btn--small" onClick={() => startSave(p.planned!)}>
-                Save the route planned for {p.droneName}
+                Save the mission planned for {p.droneName}
               </button>
               <button
                 type="button"
@@ -218,7 +218,7 @@ export function RouteLibrary(p: Props) {
           {scheduling && p.planned && (
             <form
               className="route-library__save"
-              aria-label="Schedule the route"
+              aria-label="Schedule the mission"
               onSubmit={(e) => {
                 e.preventDefault()
                 void schedule()
@@ -282,7 +282,7 @@ export function RouteLibrary(p: Props) {
               )}
               <div className="route-library__hint">
                 It takes off from where {p.droneName} is now. Before each flight the bridge checks it’s still there, on the ground and
-                free, with the battery for the route and the way home; if not, that flight is skipped (it shows in the history).
+                free, with the battery for the mission and the way home; if not, that flight is skipped (it shows in the history).
               </div>
               {scheduling.error && <div className="drone-panel__error">{scheduling.error}</div>}
               <div className="route-library__row">
@@ -339,7 +339,7 @@ export function RouteLibrary(p: Props) {
               </ul>
             ) : (
               <div className="route-library__hint">
-                No saved routes yet. Plan a route, then save it here to fly it again on any drone.
+                No saved missions yet. Plan a mission, then save it here to fly it again on any drone.
               </div>
             ))}
 
@@ -384,7 +384,7 @@ export function RouteLibrary(p: Props) {
               </ul>
             ) : (
               <div className="route-library__hint">
-                Nothing scheduled. Plan a route (or load a saved one) for a drone on the ground, then schedule it here to fly at set
+                Nothing scheduled. Plan a mission (or load a saved one) for a drone on the ground, then schedule it here to fly at set
                 times.
               </div>
             ))}
@@ -416,7 +416,7 @@ export function RouteLibrary(p: Props) {
                 ))}
               </ul>
             ) : (
-              <div className="route-library__hint">No routes flown yet.</div>
+              <div className="route-library__hint">No missions flown yet.</div>
             ))}
         </div>
       )}
@@ -442,7 +442,7 @@ function stopCount(plan: RoutePlan): string {
 
 function defaultName(plan: RoutePlan): string {
   const stops = chosenStops(plan)
-  return (stops.length ? stops[stops.length - 1].label : 'Route').slice(0, 60)
+  return (stops.length ? stops[stops.length - 1].label : 'Mission').slice(0, 60)
 }
 
 function resultText(r: HistoryRun): string {

@@ -368,7 +368,7 @@ class Store:
     @staticmethod
     def check_template_name(name) -> str:
         if not isinstance(name, str) or not name.strip():
-            raise StoreError("Give the route a name")
+            raise StoreError("Give the mission a name")
         name = " ".join(name.split())
         if len(name) > MAX_TEMPLATE_NAME_CHARS:
             raise StoreError(f"Keep the name under {MAX_TEMPLATE_NAME_CHARS} characters")
@@ -380,13 +380,13 @@ class Store:
         now = time.time()
         row = self.db.execute("SELECT id FROM templates WHERE name = ?", (name,)).fetchone()
         if row and not replace:
-            raise StoreError(f"There's already a route called {name!r}")
+            raise StoreError(f"There's already a mission called {name!r}")
         if row:
             self.db.execute("UPDATE templates SET name = ?, plan = ?, updated_at = ? WHERE id = ?", (name, json.dumps(plan), now, row["id"]))
             template_id = row["id"]
         else:
             if self.db.execute("SELECT COUNT(*) FROM templates").fetchone()[0] >= MAX_TEMPLATES:
-                raise StoreError(f"There are already {MAX_TEMPLATES} saved routes: delete some first")
+                raise StoreError(f"There are already {MAX_TEMPLATES} saved missions: delete some first")
             template_id = self.db.execute(
                 "INSERT INTO templates (name, plan, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
                 (name, json.dumps(plan), user, now, now),
@@ -395,7 +395,7 @@ class Store:
 
     def delete_template(self, template_id) -> None:
         if not isinstance(template_id, int) or not self.db.execute("DELETE FROM templates WHERE id = ?", (template_id,)).rowcount:
-            raise StoreError("No such saved route")
+            raise StoreError("No such saved mission")
 
     def templates(self) -> list[dict]:
         rows = self.db.execute("SELECT * FROM templates ORDER BY name COLLATE NOCASE")

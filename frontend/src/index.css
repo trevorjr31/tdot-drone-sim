@@ -1360,6 +1360,7 @@ body,
   min-width: 0;
   padding: 7px 8px;
   border: 1px solid var(--panel-border);
+  border-top: 3px solid var(--drone-colour, var(--panel-border));
   border-radius: 8px;
   background: var(--panel-bg);
   color: var(--panel-text);
@@ -1373,8 +1374,9 @@ body,
 }
 
 .drone-picker__item.is-selected {
-  border-color: rgba(255, 209, 102, 0.7);
-  box-shadow: 0 0 0 1px rgba(255, 209, 102, 0.35);
+  border-color: rgba(255, 255, 255, 0.55);
+  border-top-color: var(--drone-colour, rgba(255, 255, 255, 0.55));
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.25);
 }
 
 .drone-picker__name {

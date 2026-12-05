@@ -215,7 +215,7 @@ export function DronePanel(props: Props) {
               className="drone-panel__release"
               onClick={p.onRelease}
               disabled={p.busy !== null}
-              title="Let another pilot fly it. It carries on with whatever it's doing (a route keeps going)."
+              title="Let another pilot fly it. It carries on with whatever it's doing (a mission keeps going)."
             >
               Give up control of {p.name}
             </button>
@@ -287,7 +287,7 @@ function ChooseMission(p: Props['px4'] & { ready: boolean }) {
         <span>Take off now and fly with the keyboard</span>
       </button>
       <button type="button" className="drone-panel__choice" onClick={p.onPlanRoute} disabled={!p.ready}>
-        <strong>Plan a route</strong>
+        <strong>Plan a mission</strong>
         <span>Choose a destination, then take off and fly there</span>
       </button>
     </div>
@@ -313,7 +313,7 @@ function RoutePlanner(
   return (
     <>
       <div className="drone-panel__label">
-        Plan a route
+        Plan a mission
         <button type="button" className="drone-panel__back" onClick={p.onBack}>
           ← Back
         </button>
@@ -454,7 +454,7 @@ function ComposeBox({ status, onCompose, onClear }: { status: ComposeStatus; onC
   }
   return (
     <div className="compose">
-      <div className="drone-panel__step">Describe your route</div>
+      <div className="drone-panel__step">Describe your mission</div>
       <textarea
         className="compose__text"
         rows={2}
@@ -469,7 +469,7 @@ function ComposeBox({ status, onCompose, onClear }: { status: ComposeStatus; onC
           }
         }}
         disabled={asking}
-        aria-label="Describe your route in words"
+        aria-label="Describe your mission in words"
       />
       <div className="drone-panel__buttons">
         <button type="button" className="btn" onClick={send} disabled={asking || !text.trim()}>
@@ -611,7 +611,7 @@ function FlightControls(p: Props['px4']) {
       </div>
 
       <button type="button" className="btn btn--block" disabled={!p.canFly} onClick={p.onPlanRoute}>
-        Plan a route
+        Plan a mission
       </button>
     </>
   )
@@ -691,7 +691,7 @@ function Autopilot(p: Props['px4']) {
       {!r?.returning && <ReturnWarning plan={p.returnPlan} />}
       {r?.startsInS != null ? (
         <button type="button" className="btn btn--block" onClick={p.onCancelRoute} disabled={p.busy === 'cancelRoute'}>
-          Cancel the route
+          Cancel the mission
         </button>
       ) : r && r.phase !== 'arrived' && (
         <button
@@ -709,7 +709,7 @@ function Autopilot(p: Props['px4']) {
         </button>
       )}
       <div className="drone-panel__hint">
-        PX4 flies the whole route itself, even if this page closes. Taking over stops it (the drone holds where it is) and
+        PX4 flies the whole mission itself, even if this page closes. Taking over stops it (the drone holds where it is) and
         gives you the controls.
       </div>
     </>
@@ -790,9 +790,9 @@ function RouteCheck({
   ceilingM: number
 }) {
   if (!c) return null
-  if (c.status === 'checking') return <div className="drone-panel__hint">Checking the buildings along the route…</div>
+  if (c.status === 'checking') return <div className="drone-panel__hint">Checking the buildings along the way…</div>
   if (c.status === 'error')
-    return <div className="drone-panel__check is-warn">Couldn't check the buildings on the route. Fly high to be safe.</div>
+    return <div className="drone-panel__check is-warn">Couldn't check the buildings on the way. Fly high to be safe.</div>
   if (!c.highest && !c.detours.length) return <div className="drone-panel__check is-ok">No buildings on the way.</div>
   const name = (b: { name: string | null; heightM: number }) => (
     <>
@@ -804,7 +804,7 @@ function RouteCheck({
   if (problem?.kind === 'ceiling')
     return (
       <div className="drone-panel__check is-bad">
-        The route passes {what}: too tall to clear under the {ceilingM} m ceiling. Choose another destination.
+        The path passes {what}: too tall to clear under the {ceilingM} m ceiling. Choose another destination.
       </div>
     )
   if (problem)
@@ -877,7 +877,7 @@ function RouteSummary({ estimate: e, battery: b, stops }: { estimate: RouteEstim
   const pct = (x: number) => `${Math.max(0, Math.round(x * 100))}%`
   return (
     <>
-      <div className="drone-panel__summary" aria-label="Route estimate">
+      <div className="drone-panel__summary" aria-label="Mission estimate">
         <span>
           <strong>{formatDistance(e.distanceM)}</strong> {stops > 1 ? `· ${stops} stops` : ''}
         </span>

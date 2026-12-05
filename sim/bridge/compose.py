@@ -151,7 +151,7 @@ def user_message(text: str, context: dict) -> str:
 
 def check_text(text) -> str:
     if not isinstance(text, str) or not text.strip():
-        raise ComposeError("Describe the route first")
+        raise ComposeError("Describe the mission first")
     text = text.strip()
     if len(text) > MAX_TEXT_CHARS:
         raise ComposeError(f"That's too long: keep it under {MAX_TEXT_CHARS} characters")
@@ -167,20 +167,20 @@ def parse_plan(data, context: dict | None = None) -> dict:
     """
     context = context or {}
     if not isinstance(data, dict) or not isinstance(data.get("routes"), list) or not isinstance(data.get("questions"), list):
-        raise ComposeError("Claude's answer wasn't a route")
+        raise ComposeError("Claude's answer wasn't a mission")
     planning_for = context.get("droneId") if isinstance(context.get("droneId"), int) else None
     known = {d["id"]: d for d in context_drones(context)}
     routes, seen = [], set()
     for r in data["routes"]:
         if not isinstance(r, dict) or not isinstance(r.get("steps"), list):
-            raise ComposeError("Claude's answer wasn't a route")
+            raise ComposeError("Claude's answer wasn't a mission")
         drone_id = r.get("drone_id")
         if drone_id is None:
             drone_id = planning_for
         elif not isinstance(drone_id, int) or isinstance(drone_id, bool) or (known and drone_id not in known):
             raise ComposeError(f"There's no drone {drone_id}")
         if drone_id in seen:
-            raise ComposeError("Claude's answer had two routes for one drone")
+            raise ComposeError("Claude's answer had two missions for one drone")
         seen.add(drone_id)
         steps = []
         for s in r["steps"]:
@@ -198,7 +198,7 @@ def parse_plan(data, context: dict | None = None) -> dict:
 async def compose_route(client, text, context: dict | None) -> dict:
     """Asks Claude for the step list for `text`. Raises ComposeError with a message for the pilot."""
     if client is None:
-        raise ComposeError("Text routes need an Anthropic API key (ANTHROPIC_API_KEY for the bridge)")
+        raise ComposeError("Text missions need an Anthropic API key (ANTHROPIC_API_KEY for the bridge)")
     text = check_text(text)
     import anthropic
 
@@ -223,16 +223,16 @@ async def compose_route(client, text, context: dict | None) -> dict:
         raise ComposeError(f"Claude couldn't plan that (error {e.status_code})") from e
 
     if response.stop_reason == "refusal":
-        raise ComposeError("Claude declined to plan that route")
+        raise ComposeError("Claude declined to plan that mission")
     if response.stop_reason == "max_tokens":
-        raise ComposeError("That route is too long to plan in one go")
+        raise ComposeError("That mission is too long to plan in one go")
     text_block = next((b.text for b in response.content if b.type == "text"), None)
     if text_block is None:
-        raise ComposeError("Claude's answer wasn't a route")
+        raise ComposeError("Claude's answer wasn't a mission")
     try:
         data = json.loads(text_block)
     except json.JSONDecodeError as e:
-        raise ComposeError("Claude's answer wasn't a route") from e
+        raise ComposeError("Claude's answer wasn't a mission") from e
     usage = response.usage
     plan = parse_plan(data, context)
     log.info("Composed: %s, %d questions (%s in / %s out tokens)",

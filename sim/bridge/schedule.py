@@ -115,7 +115,7 @@ def preflight(d: dict) -> str | None:
         return f"{d['controller']} had control of it"
     away = distance_m(*d["at"], *d["start"])
     if away > START_RADIUS_M:
-        return f"the drone wasn't where the route starts ({away:.0f} m away)"
+        return f"the drone wasn't where the mission starts ({away:.0f} m away)"
     if d["battery"] < d["batteryNeeded"]:
         return f"not enough battery ({d['battery']:.0%}, it needs {d['batteryNeeded']:.0%})"
     return None

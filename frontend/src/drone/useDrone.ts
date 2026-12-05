@@ -430,7 +430,7 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
     setAutopilot(false)
     setMission(neverStarted && !inAirRef.current ? 'choose' : 'free')
     droneView?.setTarget(null)
-    if (!neverStarted) setPx4Error(`The route stopped: PX4 took over (${stateRef.current?.flightMode ?? 'another mode'}).`)
+    if (!neverStarted) setPx4Error(`The mission stopped: PX4 took over (${stateRef.current?.flightMode ?? 'another mode'}).`)
   }, [bridgeRoute, droneView, updateRun])
   // Where it's heading: the next stop (not circle points, which come every few seconds).
   const headingTo = routeRun?.steps.find((st, k) => k >= stepIndex && (st.kind === 'fly' || st.kind === 'hover' || st.kind === 'land'))
@@ -698,7 +698,7 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
    */
   const buildRoute = useCallback(
     async (s: HudInfo['state'], chosenAltM: number, opts: StartOptions = {}): Promise<BuiltRoute | { error: string }> => {
-      if (!routeStops.length) return { error: 'No route planned.' }
+      if (!routeStops.length) return { error: 'No mission planned.' }
       let altM = chosenAltM
       const config = simConfigRef.current
       const start = { lat: s.lat, lon: s.lon, relAltM: s.relAltM, inAir: inAirRef.current }
@@ -715,7 +715,7 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
           return {
             error:
               problem.kind === 'ceiling'
-                ? `This route needs ${problem.needM} m to clear the buildings on the way, above the ${config.ceilingM} m ceiling.`
+                ? `This mission needs ${problem.needM} m to clear the buildings on the way, above the ${config.ceilingM} m ceiling.`
                 : `Too low for the destination: it needs at least ${problem.needM} m.`,
           }
         }
@@ -726,7 +726,7 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
         const b = batteryFor(estimateRoute(start, steps, config), path, check, altM, s, config)
         batteryNeeded = Math.min(1, b.now - b.atHome + b.reserve)
         if (!b.ok) {
-          return { error: `Not enough battery: this route and the flight home would leave ${pct(b.atHome)}, under the ${pct(b.reserve)} reserve.` }
+          return { error: `Not enough battery: this mission and the flight home would leave ${pct(b.atHome)}, under the ${pct(b.reserve)} reserve.` }
         }
       }
       let plan = { steps: routeSteps(start, path, legMinSafe, altM, routeEnding, roofAlt(check)), stops: path }
@@ -804,10 +804,10 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
     async (name: string, spec: ScheduleSpec, chosenAltM: number) => {
       const s = stateRef.current
       if (!s) throw new Error('Waiting for the drone’s position.')
-      if (inAirRef.current) throw new Error('Land first: a scheduled route starts from where the drone is on the ground.')
+      if (inAirRef.current) throw new Error('Land first: a scheduled mission starts from where the drone is on the ground.')
       const built = await buildRoute(s, chosenAltM)
       if ('error' in built) throw new Error(built.error)
-      if (built.batteryNeeded === null) throw new Error('The building data isn’t loaded yet, so the route can’t be checked: try again in a moment.')
+      if (built.batteryNeeded === null) throw new Error('The building data isn’t loaded yet, so the mission can’t be checked: try again in a moment.')
       return px4.scheduleRoute({ name, plan: built.record, points: built.items, batteryNeeded: built.batteryNeeded, spec, roof: built.roof })
     },
     [buildRoute, px4],
@@ -970,7 +970,7 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
         return false
       }
       if (!result.ok) {
-        setCompose({ state: 'error', text, message: "Couldn't make that into a route:", problems: result.problems })
+        setCompose({ state: 'error', text, message: "Couldn't make that into a mission:", problems: result.problems })
         return false
       }
       const { route } = result
