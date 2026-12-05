@@ -660,6 +660,19 @@ body,
   font-size: 12px;
 }
 
+.drone-panel__error .btn {
+  margin-top: 6px;
+}
+
+/* Keeping clear of another drone (the bridge's in-flight guard). */
+.drone-panel__traffic {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(255, 183, 3, 0.16);
+  color: #ffd770;
+  font-size: 12px;
+}
+
 .btn--small {
   flex: 0 0 auto;
   padding: 4px 10px;

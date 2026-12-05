@@ -4,7 +4,16 @@ import type { DroneView, FlyToTarget, HudInfo, RoutePreview } from './droneView'
 import { BatteryEstimator, batteryThresholds, type BatteryInfo } from './battery'
 import { DEFAULT_SIM_CONFIG, RETURN_MIN_ALT_M, returnMaxAltM, type SimConfig } from './simConfig'
 import { KeyboardFlight } from './keyboardFlight'
-import { type BridgeRoute, type BridgeStatus, type BridgeUser, type DroneLink, type Px4Command, type Px4CommandParams } from './px4Bridge'
+import {
+  CommandError,
+  type BridgeRoute,
+  type BridgeStatus,
+  type BridgeUser,
+  type DroneLink,
+  type DroneTraffic,
+  type Px4Command,
+  type Px4CommandParams,
+} from './px4Bridge'
 import type { CrashSite } from './crash'
 import { useCollisions } from './useCollisions'
 import { loadMassingIndex, loadMassingTile, loadPlaces } from '../data/torontoData'
@@ -160,7 +169,12 @@ export type RouteProgress = {
   returning: boolean
   /** Paused: PX4 holds where it is until resumed. */
   paused: boolean
+  /** Waiting to start (to let another drone pass): seconds to go, else null. */
+  startsInS: number | null
 }
+
+/** A route refused because it meets another drone, and the wait that would let it pass. */
+export type TrafficOffer = { droneName: string; waitS: number }
 
 /** Pre-flight choice: free flying with the keyboard, or a planned route to a destination. */
 export type Mission = 'choose' | 'free' | 'route'
@@ -253,6 +267,13 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
   /** The route PX4 is flying as a mission, as the bridge reports it. */
   const [bridgeRoute, setBridgeRoute] = useState<BridgeRoute | null>(px4.route)
   useEffect(() => px4.onRoute(setBridgeRoute), [px4])
+  /** Keeping clear of another drone (the bridge's in-flight guard). */
+  const [traffic, setTraffic] = useState<DroneTraffic | null>(px4.traffic)
+  useEffect(() => px4.onTraffic(setTraffic), [px4])
+  /** The route just refused for meeting another drone: "Start in X" sends it again with the wait. */
+  const [trafficOffer, setTrafficOffer] = useState<(TrafficOffer & { start: () => void }) | null>(null)
+  /** The last command's refusal (px4Command shows it; startRoute looks at its details). */
+  const lastErrorRef = useRef<unknown>(null)
   const [routeSafety, setRouteSafety] = useState<RouteSafety | null>(null)
   /** Battery level and minutes left (from the drain rate) while flying. */
   const [battery, setBattery] = useState<BatteryInfo | null>(null)
@@ -315,12 +336,15 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
     (action: Px4Command, params?: Px4CommandParams): Promise<boolean> => {
       setPx4Busy(action)
       setPx4Error(null)
+      setTrafficOffer(null)
+      lastErrorRef.current = null
       if (action === 'takeoff') droneView?.clearTrail()
       if (action !== 'goto') droneView?.setTarget(null) // a new command replaces any fly-to
       return px4
         .command(action, params)
         .then(() => true)
         .catch((err: unknown) => {
+          lastErrorRef.current = err
           setPx4Error(err instanceof Error ? err.message : String(err))
           if (action === 'goto') droneView?.setTarget(null)
           return false
@@ -344,6 +368,7 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
   useEffect(() => {
     const run = routeRunRef.current
     if (!run) return
+    const before = routeSeen.current
     if (bridgeRoute?.id === run.id) {
       routeSeen.current = bridgeRoute
       setSeenRoute(bridgeRoute)
@@ -351,12 +376,14 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
     const seen = routeSeen.current
     const lost = !bridgeRoute && seen?.id === run.id && seen.state !== 'done' && inAirRef.current
     if (!lost && !(bridgeRoute?.id === run.id && bridgeRoute.state === 'stopped')) return
-    // Something else took over (PX4 itself, e.g. a low-battery Return; another app; a PX4 restart).
+    // Something else took over (PX4 itself, e.g. a low-battery Return; another app; a PX4 restart),
+    // or a route waiting to start didn't (the bridge's notice says why).
+    const neverStarted = before?.id === run.id && before.state === 'waiting'
     updateRun(null)
     setAutopilot(false)
-    setMission('free')
+    setMission(neverStarted && !inAirRef.current ? 'choose' : 'free')
     droneView?.setTarget(null)
-    setPx4Error(`The route stopped: PX4 took over (${stateRef.current?.flightMode ?? 'another mode'}).`)
+    if (!neverStarted) setPx4Error(`The route stopped: PX4 took over (${stateRef.current?.flightMode ?? 'another mode'}).`)
   }, [bridgeRoute, droneView, updateRun])
   // Where it's heading: the next stop (not circle points, which come every few seconds).
   const headingTo = routeRun?.steps.find((st, k) => k >= stepIndex && (st.kind === 'fly' || st.kind === 'hover' || st.kind === 'land'))
@@ -511,6 +538,15 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
     droneView?.setPreview(previewKey === 'null' ? null : (JSON.parse(previewKey) as RoutePreview))
   }, [droneView, previewKey])
 
+  // A clock for a waiting route's countdown (ticks only while one waits).
+  const waiting = bridgeRoute?.state === 'waiting'
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!waiting) return
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [waiting])
+
   let routeProgress: RouteProgress | null = null
   if (autopilot && routeRun) {
     const { steps, stops } = routeRun
@@ -532,6 +568,7 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
       detour: !circling && !!stops[stepStop(steps, i, stops.length)]?.via,
       returning,
       paused: live?.state === 'paused',
+      startsInS: live?.state === 'waiting' ? Math.max(0, Math.ceil(((live.startsAt ?? now) - now) / 1000)) : null,
       heightM: step ? ('altM' in step ? step.altM : (hud?.state.relAltM ?? 0)) : routeRun.altM,
       remaining: step && start ? estimateRoute(start, steps.slice(i), simConfig) : null,
       finalDescent: phase === 'descending' && !steps.some((st, k) => k > i && st.kind === 'fly'),
@@ -660,14 +697,24 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
         returnFrom = joined.returnFrom
       }
       const { items, stepOf } = missionItems(start, plan.steps)
-      const id = crypto.randomUUID()
-      if (!(await px4Command('flyRoute', { points: items, routeId: id }))) return
-      if (!start.inAir) droneView?.clearTrail()
-      setAutopilot(true)
-      lastRoute.current = { start: { lat: s.lat, lon: s.lon }, path }
-      updateRun({ id, steps: plan.steps, stepOf, stops: plan.stops, altM, kind: 'route', ending: routeEnding, returnFrom, homeFrom: path.length })
+      const fly = async (waitS?: number) => {
+        const id = crypto.randomUUID()
+        if (!(await px4Command('flyRoute', { points: items, routeId: id, waitS }))) {
+          // Meets another drone: offer to start it once that one has passed.
+          const err = lastErrorRef.current
+          const conflict = err instanceof CommandError ? err.traffic : null
+          if (conflict?.waitS)
+            setTrafficOffer({ droneName: px4.nameOf(conflict.droneId), waitS: conflict.waitS, start: () => void fly(conflict.waitS!) })
+          return
+        }
+        if (!start.inAir) droneView?.clearTrail()
+        setAutopilot(true)
+        lastRoute.current = { start: { lat: s.lat, lon: s.lon }, path }
+        updateRun({ id, steps: plan.steps, stepOf, stops: plan.stops, altM, kind: 'route', ending: routeEnding, returnFrom, homeFrom: path.length })
+      }
+      await fly()
     },
-    [routeStops, routeSafety, updateRun, routeEnding, px4Command, droneView],
+    [routeStops, routeSafety, updateRun, routeEnding, px4Command, droneView, px4],
   )
 
   /** Leave the autopilot: the drone holds where it is and the manual controls take over. */
@@ -739,7 +786,7 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
     const steps = returnSteps(start, check.path, check.legMinSafeM, RETURN_MIN_ALT_M, config.afterReturn === 'land')
     const { items, stepOf } = missionItems(start, steps)
     const id = crypto.randomUUID()
-    if (!(await px4Command('flyRoute', { points: items, routeId: id })))
+    if (!(await px4Command('flyRoute', { points: items, routeId: id, ignoreTraffic: true })))
       return pxReturn('Couldn’t start the flight home round the buildings: PX4 is flying straight home (watch for tall buildings).')
     setMission('free')
     setRouteStops([])
@@ -890,6 +937,9 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
         url: px4.url,
         busy: px4Busy,
         error: px4Error,
+        trafficOffer: trafficOffer && { droneName: trafficOffer.droneName, waitS: trafficOffer.waitS },
+        onStartLater: () => trafficOffer?.start(),
+        traffic: traffic && { ...traffic, droneName: px4.nameOf(traffic.with) },
         onCommand: (action: Px4Command, params?: Px4CommandParams) => void px4Command(action, params),
         canFly,
         keysActive,
@@ -931,6 +981,7 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
         onTakeOver: takeOver,
         onPauseRoute: () => void px4Command('pauseRoute'),
         onResumeRoute: () => void px4Command('resumeRoute'),
+        onCancelRoute: () => void px4Command('cancelRoute'),
         onReturnHome: () => void returnHome(),
       },
       inAir: hud?.state.inAir ?? false,
@@ -940,6 +991,8 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
     /** Who's flying it, and whether it's this pilot (for the drone picker). */
     controller,
     mine,
+    /** Keeping clear of another drone right now (for the drone picker). */
+    traffic,
     trailVisible,
     /** Return home's building-aware height (for Settings). */
     returnPlan,

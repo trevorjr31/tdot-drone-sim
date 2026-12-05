@@ -224,7 +224,7 @@ export class DroneView {
   crash(site: CrashSite) {
     // Land on what's actually below in the 3D scene (e.g. a podium roof), not the street
     // level from the City data, which could be inside a lower part of the building.
-    const exclude = [...this.parts.map((p) => p.entity), ...this.others]
+    const exclude = this.notGround()
     const below = this.viewer.scene.sampleHeightSupported
       ? this.viewer.scene.sampleHeight(Cartographic.fromDegrees(site.lon, site.lat), exclude)
       : undefined
@@ -427,12 +427,22 @@ export class DroneView {
     camera.lookAtTransform(frame, this.orbit)
   }
 
+  /**
+   * What a ground sample must look through: everything in the viewer's own entity
+   * collection, which holds only drawn overlays (every drone's model, trail, height line,
+   * label and route markers, and the search pin), never the ground. Excluding only this
+   * drone's own let another drone's trail overhead pass for the ground.
+   */
+  private notGround(): Entity[] {
+    return [...this.viewer.entities.values]
+  }
+
   /** Height of whatever is rendered directly below the drone (Google mesh, terrain or massing). */
   private sampleGround(state: DroneState) {
     const scene = this.viewer.scene
     if (!scene.sampleHeightSupported) return
     const below = Cartographic.fromDegrees(state.lon, state.lat)
-    const exclude = [...this.parts.map((p) => p.entity), ...this.others]
+    const exclude = this.notGround()
     const ground = scene.sampleHeight(below, exclude)
     if (ground === undefined) {
       this.aglM = null

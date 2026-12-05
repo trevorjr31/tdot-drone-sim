@@ -108,6 +108,7 @@ function App() {
                 battery: slot.hud?.state.battery ?? null,
                 controller: slot.controller,
                 mine: slot.mine,
+                traffic: slot.traffic,
               }
             })}
             selectedId={selectedId}

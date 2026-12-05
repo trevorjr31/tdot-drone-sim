@@ -22,8 +22,30 @@ from mavsdk_grpc.shell import Device
 from websockets.asyncio.server import ServerConnection
 
 import route
+import traffic
 
 log = logging.getLogger("bridge")
+
+
+class TrafficConflict(ValueError):
+    """A route that would meet another drone: who, when, and how long a wait would clear it."""
+
+    def __init__(self, other_name: str, other_id: int, at_s: float, wait_s: float | None) -> None:
+        self.other_id, self.at_s, self.wait_s = other_id, at_s, wait_s
+        advice = (
+            f"Start it in {_duration(wait_s)} to let it pass, or plan it at another height."
+            if wait_s is not None
+            else "Waiting won't help: plan it at another height or another way."
+        )
+        super().__init__(f"That route meets {other_name} about {_duration(at_s)} in. {advice}")
+
+    def detail(self) -> dict:
+        return {"droneId": self.other_id, "atS": round(self.at_s), "waitS": self.wait_s}
+
+
+def _duration(s: float) -> str:
+    s = round(s)
+    return f"{s // 60} min {s % 60:02d} s" if s >= 60 else f"{s} s"
 
 
 class DroneLog(logging.LoggerAdapter):
@@ -155,6 +177,16 @@ class Drone:
         # The route PX4 is flying as a mission (see "Routes" in the docstring), or None.
         self.route: dict | None = None
         self.route_started_at = 0.0
+        self.route_starts_at = 0.0  # a waiting route's start (monotonic)
+        # The route's checked points (for other routes' conflict checks), and the last fly-to.
+        self.route_points: list[dict] | None = None
+        self.goto_target: tuple[float, float, float] | None = None
+        # Velocity north, east, down (m/s).
+        self.vel_ned = (0.0, 0.0, 0.0)
+        # Giving way to another drone (see traffic.py), or None: {"with": id, "action":
+        # "climbing"|"holding", "resume": "route"|"goto"|"spot"|None, "spot": (lat, lon, amsl)}.
+        self.traffic: dict | None = None
+        self.traffic_clear_since: float | None = None
         self.geofence = {"source": None, "points": 0, "ceilingM": self.hub.config["ceilingM"], "uploaded": False, "error": None}
         # Height PX4 returns home at, as last set (None until set on connect).
         self.return_alt: float | None = None
@@ -462,6 +494,7 @@ class Drone:
 
     async def watch_velocity(self) -> None:
         async for v in self.px4.telemetry.velocity_ned():
+            self.vel_ned = (v.north_m_s, v.east_m_s, v.down_m_s)
             self.s.update(groundSpeedMs=math.hypot(v.north_m_s, v.east_m_s), climbRateMs=-v.down_m_s)
 
     async def watch_battery(self) -> None:
@@ -498,6 +531,7 @@ class Drone:
     async def forget_route(self) -> None:
         """Clears the route's mission, so PX4's Return goes straight home again (on the ground: PX4 still says Mission)."""
         self.route = None
+        self.route_points = None
         try:
             await self.set_param("RTL_TYPE", RTL_TYPE_DIRECT)
             await self.px4.mission.clear_mission()
@@ -510,16 +544,67 @@ class Drone:
     def stop_route(self, why: str) -> None:
         """Something else took over from the route: PX4 keeps its mission (for Return) until replaced."""
         r = self.route
-        if r and r["state"] in ROUTE_ACTIVE:
+        if r and r["state"] == "waiting":
+            r["state"] = "stopped"
+            self.log.info("Route cancelled before it started (%s)", why)
+            self.hub.broadcast_status()
+        elif r and r["state"] in ROUTE_ACTIVE:
             r["state"] = "stopped"
             self.log.info("Route stopped (%s) at point %d of %d", why, r["current"] + 1, r["total"])
             self.hub.broadcast_status()
 
+    def check_traffic(self, points: list[dict], wait_s: float) -> None:
+        """Raises TrafficConflict if the route, started after wait_s, meets another drone (traffic.py)."""
+        s = self.s
+        home_alt = (s["home"] or {"altAmslM": s["altAmslM"] - s["relAltM"]})["altAmslM"]
+        tl = traffic.route_timeline(self.hub.frame, self.local()[0], points, home_alt, self.hub.config)
+        others = {d.id: d.timeline() for d in self.hub.drones.values() if d is not self and d.tracked}
+        conflict = traffic.route_conflict(tl, others, wait_s)
+        if conflict:
+            other_id, at_s = conflict
+            raise TrafficConflict(self.hub.drones[other_id].name, other_id, at_s, traffic.earliest_start(tl, others))
+
     async def fly_route(self, msg: dict) -> None:
-        """Uploads the route as a mission and starts it, arming first from the ground."""
-        a = self.px4.action
+        """
+        Checks the route against the other drones (unless "ignoreTraffic"), then uploads it as
+        a mission and starts it, arming first from the ground; with "waitS", starts it that
+        much later instead.
+        """
         s = self.s
         points = route.parse_points(msg.get("points"), {"lat": s["lat"], "lon": s["lon"], "inAir": s["inAir"]}, self.hub.config["ceilingM"])
+        wait = msg.get("waitS") or 0
+        if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not 0 <= wait <= traffic.MAX_START_WAIT_S:
+            raise ValueError(f"waitS must be 0 to {traffic.MAX_START_WAIT_S:.0f} s")
+        if msg.get("ignoreTraffic") is not True:  # the flight home mustn't be refused (the in-flight guard still applies)
+            self.check_traffic(points, float(wait))
+        route_id = str(msg.get("routeId") or "")
+        if wait > 0:
+            self.route = {"id": route_id, "current": 0, "total": len(points), "state": "waiting"}
+            self.route_points = points
+            self.route_starts_at = time.monotonic() + wait
+            self.log.info("Route waiting %.0f s for the way to clear", wait)
+            self.hub.broadcast_status()
+            asyncio.create_task(self.start_later(self.route))
+            return
+        await self.start_route(points, route_id)
+
+    async def start_later(self, r: dict) -> None:
+        """A waiting route's start: checked again first (other drones may have changed plans)."""
+        await asyncio.sleep(max(0.0, self.route_starts_at - time.monotonic()))
+        if self.route is not r or r["state"] != "waiting":
+            return  # cancelled or replaced meanwhile
+        try:
+            self.check_traffic(self.route_points, 0.0)
+            await self.start_route(self.route_points, r["id"])
+        except Exception as e:  # noqa: BLE001
+            r["state"] = "stopped"
+            self.log.warning("Waiting route not started: %s", e)
+            self.hub.broadcast_notice(self.id, f"The route didn't start: {e}")
+            self.hub.broadcast_status()
+
+    async def start_route(self, points: list[dict], route_id: str) -> None:
+        a = self.px4.action
+        s = self.s
         if not s["inAir"] and s["armed"] and s["flightMode"] == "Offboard":
             # Landed while keyboard flying: PX4 won't take a new mode until it's out of offboard.
             await a.hold()
@@ -527,7 +612,8 @@ class Drone:
         await self.px4.mission.set_return_to_launch_after_mission(False)
         await self.px4.mission.upload_mission(MissionPlan(route.mission_items(points)))
         self.return_path_points = 0
-        self.route = {"id": str(msg.get("routeId") or ""), "current": 0, "total": len(points), "state": "flying"}
+        self.route = {"id": route_id, "current": 0, "total": len(points), "state": "flying"}
+        self.route_points = points
         self.route_started_at = time.monotonic()
         self.hub.broadcast_status()
         try:
@@ -572,15 +658,27 @@ class Drone:
         if action == "returnPath":
             await self.set_return_path(list(msg.get("points") or []))
             return
-        # Any explicit command takes over from keyboard flying (a deliberate switch, so no block).
+        # Any explicit command takes over from keyboard flying (a deliberate switch, so no block),
+        # and from giving way to another drone (the pilot decides now).
         self.offboard_active = False
         self.offboard_blocked = False
+        if self.traffic:
+            self.log.info("Pilot command (%s): no longer giving way to drone %s", action, self.traffic["with"])
+            self.traffic = None
+            self.hub.broadcast_status()
+        if action != "goto":
+            self.goto_target = None
         if action == "pauseRoute":
             if not (self.route and self.route["state"] == "flying"):
                 raise ValueError("No route to pause")
             await self.px4.mission.pause_mission()
             self.route["state"] = "paused"
             self.hub.broadcast_status()
+            return
+        if action == "cancelRoute":
+            if not (self.route and self.route["state"] == "waiting"):
+                raise ValueError("No route waiting to start")
+            self.stop_route("cancelled")
             return
         if action == "resumeRoute":
             if not (self.route and self.route["state"] == "paused"):
@@ -632,6 +730,7 @@ class Drone:
             rel = self.s["relAltM"] if rel is None else max(5.0, min(self.hub.config["ceilingM"], float(rel)))
             # NaN yaw: let PX4 face the direction of travel.
             await a.goto_location(lat, lon, home["altAmslM"] + rel, math.nan)
+            self.goto_target = (lat, lon, home["altAmslM"] + rel)
         else:
             raise ValueError(f"Unknown action: {action}")
 
@@ -723,10 +822,108 @@ class Drone:
                     await self.px4.action.hold()
                     break
                 v = self.velocity if idle <= VELOCITY_STALE_S else (0.0, 0.0, 0.0, 0.0)
-                await self.px4.offboard.set_velocity_body(VelocityBodyYawspeed(*v))
+                await self.px4.offboard.set_velocity_body(VelocityBodyYawspeed(*self.keep_clear(v)))
             except Exception as e:  # noqa: BLE001
                 self.log.warning("Offboard setpoint failed: %s", e)
             await asyncio.sleep(interval)
+
+    # --- keeping clear of the other drones (traffic.py) ------------------------------
+
+    def local(self) -> tuple[traffic.Vec, traffic.Vec]:
+        """Position and velocity (east, north, up) in the hub's local frame."""
+        s = self.s
+        vn, ve, vd = self.vel_ned
+        return self.hub.frame.to_local(s["lat"], s["lon"], s["altAmslM"]), (ve, vn, -vd)
+
+    def keep_clear(self, v: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+        """Keyboard velocity (forward, right, down, yaw rate) without what would close on another drone."""
+        if not any(v[:3]):
+            return v
+        others = [d.local()[0] for d in self.hub.drones.values() if d is not self and d.tracked]
+        if not others:
+            return v
+        h = math.radians(self.s["headingDeg"])
+        fwd, right, down, yaw = v
+        east, north = fwd * math.sin(h) + right * math.cos(h), fwd * math.cos(h) - right * math.sin(h)
+        e, n, up = traffic.keyboard_velocity(self.local()[0], (east, north, -down), others)
+        return (n * math.cos(h) + e * math.sin(h), -n * math.sin(h) + e * math.cos(h), -up, yaw)
+
+    @property
+    def tracked(self) -> bool:
+        """PX4 is there and has a position: the drone counts for keeping clear."""
+        return self.px4_connected and self.have_position
+
+    async def give_way(self, other_id: int) -> None:
+        """Stop and climb (or descend, near the ceiling) out of another drone's way."""
+        s = self.s
+        resume = (
+            "route" if self.route and self.route["state"] == "flying"
+            else "goto" if self.goto_target and s["flightMode"] == "Hold"
+            else "spot"
+        )
+        home = s["home"] or {"altAmslM": s["altAmslM"] - s["relAltM"]}
+        self.traffic = {"with": other_id, "action": "climbing", "resume": resume, "spot": (s["lat"], s["lon"], s["altAmslM"])}
+        self.traffic_clear_since = None
+        rel = traffic.sidestep_alt(s["relAltM"], self.hub.config["ceilingM"])
+        self.log.warning("Giving way to drone %d: %s to %.0f m (then %s)", other_id,
+                         "climbing" if rel > s["relAltM"] else "descending", rel, resume)
+        self.hub.broadcast_status()
+        try:
+            if resume == "route":
+                self.route["state"] = "paused"  # PX4 leaving Mission mode now isn't a takeover
+                await self.px4.mission.pause_mission()
+            await self.px4.action.goto_location(s["lat"], s["lon"], home["altAmslM"] + rel, math.nan)
+        except Exception as e:  # noqa: BLE001
+            self.log.warning("Couldn't give way: %s", e)
+
+    async def stop_for(self, other_id: int) -> None:
+        """About to meet another drone: stop where it is (PX4 Hold; a route pauses)."""
+        resume = "route" if self.route and self.route["state"] == "flying" else "goto" if self.goto_target else None
+        self.traffic = {"with": other_id, "action": "holding", "resume": resume, "spot": None}
+        self.traffic_clear_since = None
+        self.log.warning("Stopping: about to meet drone %d", other_id)
+        self.hub.broadcast_status()
+        try:
+            if resume == "route":
+                self.route["state"] = "paused"
+                await self.px4.mission.pause_mission()
+            else:
+                await self.px4.action.hold()
+        except Exception as e:  # noqa: BLE001
+            self.log.warning("Couldn't stop: %s", e)
+
+    async def carry_on(self) -> None:
+        """The other drone has passed: back to what it was doing."""
+        t, self.traffic = self.traffic, None
+        if not t:
+            return
+        self.log.info("Drone %d has passed: carrying on (%s)", t["with"], t["resume"] or "hover")
+        self.hub.broadcast_status()
+        try:
+            if t["resume"] == "route" and self.route and self.route["state"] == "paused":
+                await self.px4.mission.start_mission()
+                self.route["state"] = "flying"
+                self.route_started_at = time.monotonic()
+                self.hub.broadcast_status()
+            elif t["resume"] == "goto" and self.goto_target:
+                await self.px4.action.goto_location(*self.goto_target, math.nan)
+            elif t["resume"] == "spot" and t["spot"]:
+                await self.px4.action.goto_location(*t["spot"], math.nan)
+        except Exception as e:  # noqa: BLE001
+            self.log.warning("Couldn't carry on: %s", e)
+
+    def timeline(self) -> list[traffic.Vec]:
+        """Where this drone is expected to be from now on (for other routes' checks)."""
+        pos, _ = self.local()
+        r, pts = self.route, self.route_points
+        home = self.s["home"] or {"altAmslM": self.s["altAmslM"] - self.s["relAltM"]}
+        if r and pts and r["state"] == "waiting":
+            wait = int(max(0.0, self.route_starts_at - time.monotonic()) / traffic.TIMELINE_STEP_S)
+            return [pos] * wait + traffic.route_timeline(self.hub.frame, pos, pts, home["altAmslM"], self.hub.config)
+        if r and pts and r["state"] in ROUTE_ACTIVE:
+            rest = pts[max(0, min(r["current"], len(pts) - 1)) :]
+            return traffic.route_timeline(self.hub.frame, pos, rest, home["altAmslM"], self.hub.config)
+        return [pos]
 
     def status(self) -> dict:
         """This drone's part of the status message."""
@@ -739,7 +936,10 @@ class Drone:
             "returnAltM": self.return_alt,
             "returnPathPoints": self.return_path_points,
             "resetting": self.resetting,
-            "route": self.route,
+            "route": {**self.route, "startsInS": round(max(0.0, self.route_starts_at - time.monotonic()))}
+            if self.route and self.route["state"] == "waiting"
+            else self.route,
+            "traffic": {"with": self.traffic["with"], "action": self.traffic["action"]} if self.traffic else None,
         }
 
     def state(self) -> dict | None:

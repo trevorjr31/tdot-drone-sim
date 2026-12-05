@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { memoryStorage } from '../test/memoryStorage'
-import { BridgeConnection, parseServerMessage, SESSION_KEY, type BridgeStatus } from './px4Bridge'
+import { BridgeConnection, CommandError, parseServerMessage, SESSION_KEY, type BridgeStatus } from './px4Bridge'
 
 const state = {
   timeMs: 1000,
@@ -204,12 +204,50 @@ describe('BridgeConnection drones', () => {
   })
 
   it("sends a drone's commands and keyboard input with its id", () => {
-    void conn.drone(2).command('takeoff', { altitudeM: 30 })
+    // Never answered: they fail when the test disconnects.
+    conn.drone(2).command('takeoff', { altitudeM: 30 }).catch(() => {})
     expect(FakeSocket.last.sent.at(-1)).toEqual({ type: 'command', id: 'cmd-1', action: 'takeoff', droneId: 2, altitudeM: 30 })
-    void conn.drone(3).claim()
+    conn.drone(3).claim().catch(() => {})
     expect(FakeSocket.last.sent.at(-1)).toMatchObject({ action: 'claim', droneId: 3 })
     conn.drone(1).sendVelocity({ forwardMs: 5, rightMs: 0, downMs: 0, yawRateDegS: 0 })
     expect(FakeSocket.last.sent.at(-1)).toEqual({ type: 'velocity', droneId: 1, forwardMs: 5, rightMs: 0, downMs: 0, yawRateDegS: 0 })
+  })
+
+  it("reports a drone keeping clear of another, and a route waiting to start", () => {
+    vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
+    const two = conn.drone(2)
+    const traffic: unknown[] = []
+    const routes: unknown[] = []
+    two.onTraffic((t) => traffic.push(t))
+    two.onRoute((r) => routes.push(r))
+    const drones = defaultDrones()
+    drones[1].traffic = { with: 3, action: 'climbing' }
+    drones[1].route = { id: 'r1', current: 0, total: 4, state: 'waiting', startsInS: 30 }
+    FakeSocket.last.reply(statusMsg(drones))
+    expect(two.traffic).toEqual({ with: 3, action: 'climbing' })
+    expect(two.route).toMatchObject({ state: 'waiting', startsAt: 1_030_000 })
+    expect(two.nameOf(3)).toBe('Drone 3')
+    // The next status, a second later, counts down: the same route (no new event).
+    vi.spyOn(Date, 'now').mockReturnValue(1_001_000)
+    drones[1].route = { id: 'r1', current: 0, total: 4, state: 'waiting', startsInS: 29 }
+    drones[1].traffic = null
+    FakeSocket.last.reply(statusMsg(drones))
+    expect(routes).toHaveLength(1)
+    expect(traffic).toEqual([{ with: 3, action: 'climbing' }, null])
+  })
+
+  it('a route refused for meeting another drone carries the details', async () => {
+    const sent = conn.drone(1).command('flyRoute', { points: [], routeId: 'r' })
+    FakeSocket.last.reply({
+      type: 'ack',
+      id: 'cmd-1',
+      ok: false,
+      error: 'That route meets Drone 2 about 20 s in.',
+      traffic: { droneId: 2, atS: 20, waitS: 30 },
+    })
+    const err = await sent.catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(CommandError)
+    expect((err as CommandError).traffic).toEqual({ droneId: 2, atS: 20, waitS: 30 })
   })
 
   it('a notice goes to its drone', () => {

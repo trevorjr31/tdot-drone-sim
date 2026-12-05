@@ -44,6 +44,7 @@ export type Px4Command =
   | 'flyRoute'
   | 'pauseRoute'
   | 'resumeRoute'
+  | 'cancelRoute'
   | 'claim'
   | 'release'
 
@@ -61,25 +62,92 @@ export type Px4CommandParams = {
   points?: MissionItem[]
   /** flyRoute: an id the bridge reports the route by. */
   routeId?: string
+  /** flyRoute: start it this many seconds from now (to let another drone pass). */
+  waitS?: number
+  /**
+   * flyRoute: skip the check against the other drones' routes (the flight home: it mustn't
+   * be refused; the bridge still keeps the drones apart in the air).
+   */
+  ignoreTraffic?: boolean
   /** config: the sim settings to change (the bridge saves and applies them). */
   config?: Partial<SimConfig>
 }
 
 /**
  * The route PX4 is flying as a mission, as the bridge reports it: the point it's flying to
- * (0-based, `total` once done) and whether it's flying, paused, done (the last point
- * reached) or stopped (something else took over).
+ * (0-based, `total` once done) and whether it's waiting to start (to let another drone
+ * pass; `startsAt`, ms since the epoch), flying, paused, done (the last point reached) or
+ * stopped (something else took over).
  */
-export type BridgeRoute = { id: string; current: number; total: number; state: 'flying' | 'paused' | 'done' | 'stopped' }
+export type BridgeRoute = {
+  id: string
+  current: number
+  total: number
+  state: 'waiting' | 'flying' | 'paused' | 'done' | 'stopped'
+  startsAt?: number
+}
 
-function parseBridgeRoute(r: unknown): BridgeRoute | null {
+function parseBridgeRoute(r: unknown, now = Date.now()): BridgeRoute | null {
   if (!r || typeof r !== 'object') return null
   const o = r as Record<string, unknown>
-  return typeof o.id === 'string' &&
-    typeof o.current === 'number' &&
-    typeof o.total === 'number' &&
-    ['flying', 'paused', 'done', 'stopped'].includes(o.state as string)
-    ? (o as BridgeRoute)
+  if (
+    typeof o.id !== 'string' ||
+    typeof o.current !== 'number' ||
+    typeof o.total !== 'number' ||
+    !['waiting', 'flying', 'paused', 'done', 'stopped'].includes(o.state as string)
+  )
+    return null
+  const route: BridgeRoute = { id: o.id, current: o.current, total: o.total, state: o.state as BridgeRoute['state'] }
+  if (o.state === 'waiting' && typeof o.startsInS === 'number') route.startsAt = now + o.startsInS * 1000
+  return route
+}
+
+/** Same route and state; a waiting route's start moved less than this (status rounding). */
+function sameRoute(a: BridgeRoute | null, b: BridgeRoute | null): boolean {
+  if (!a || !b) return a === b
+  return (
+    a.id === b.id &&
+    a.current === b.current &&
+    a.total === b.total &&
+    a.state === b.state &&
+    Math.abs((a.startsAt ?? 0) - (b.startsAt ?? 0)) < 2000
+  )
+}
+
+/**
+ * Keeping clear of another drone, as the bridge reports it: giving way (climbing, or
+ * descending near the ceiling, out of its way) or stopped (holding) until it has passed.
+ */
+export type DroneTraffic = { with: number; action: 'climbing' | 'holding' }
+
+function parseTraffic(t: unknown): DroneTraffic | null {
+  if (!t || typeof t !== 'object') return null
+  const o = t as Record<string, unknown>
+  return typeof o.with === 'number' && (o.action === 'climbing' || o.action === 'holding') ? { with: o.with, action: o.action } : null
+}
+
+/**
+ * A route refused because it would meet another drone: which, how far in (seconds), and the
+ * wait that would let it pass (null: waiting won't help, e.g. it's hovering on the way).
+ */
+export type RouteConflict = { droneId: number; atS: number; waitS: number | null }
+
+/** A refused command: the bridge's reason, and for a route that meets another drone, the details. */
+export class CommandError extends Error {
+  readonly traffic: RouteConflict | null
+
+  constructor(message: string, traffic: RouteConflict | null = null) {
+    super(message)
+    this.name = 'CommandError'
+    this.traffic = traffic
+  }
+}
+
+function parseRouteConflict(t: unknown): RouteConflict | null {
+  if (!t || typeof t !== 'object') return null
+  const o = t as Record<string, unknown>
+  return typeof o.droneId === 'number' && typeof o.atS === 'number' && (o.waitS === null || typeof o.waitS === 'number')
+    ? { droneId: o.droneId, atS: o.atS, waitS: o.waitS }
     : null
 }
 
@@ -106,6 +174,7 @@ type BridgeDrone = {
   route?: unknown
   /** The pilot flying it (who took control), or null. */
   controller?: string | null
+  traffic?: unknown
 }
 
 /** A drone the bridge knows about: id and name. */
@@ -128,7 +197,7 @@ type ServerMessage =
       ai?: boolean
     }
   | { type: 'state'; droneId: number; state: DroneState }
-  | { type: 'ack'; id: string; ok: boolean; error: string | null; plan?: unknown }
+  | { type: 'ack'; id: string; ok: boolean; error: string | null; plan?: unknown; traffic?: unknown }
   | { type: 'notice'; level: string; message: string; droneId?: number }
   | { type: 'auth'; ok: boolean; user?: unknown; token?: string; error?: string }
 
@@ -444,7 +513,7 @@ export class BridgeConnection {
       this.pending.delete(msg.id)
       window.clearTimeout(p.timer)
       if (msg.ok) p.resolve(msg)
-      else p.reject(new Error(msg.error ?? 'Command refused'))
+      else p.reject(new CommandError(msg.error ?? 'Command refused', parseRouteConflict(msg.traffic)))
     }
   }
 
@@ -482,10 +551,12 @@ export class DroneLink implements DroneSource {
   private _latest: DroneState | null = null
   private _status: BridgeStatus
   private _route: BridgeRoute | null = null
+  private _traffic: DroneTraffic | null = null
   private readonly listeners = new Listeners<DroneState>()
   private readonly statusListeners = new Listeners<BridgeStatus>()
   private readonly routeListeners = new Listeners<BridgeRoute | null>()
   private readonly controllerListeners = new Listeners<string | null>()
+  private readonly trafficListeners = new Listeners<DroneTraffic | null>()
   private readonly noticeListeners = new Listeners<string>()
 
   constructor(conn: BridgeConnection, id: number) {
@@ -539,6 +610,16 @@ export class DroneLink implements DroneSource {
     return this._info?.controller ?? null
   }
 
+  /** Keeping clear of another drone right now (the bridge's in-flight guard), or null. */
+  get traffic() {
+    return this._traffic
+  }
+
+  /** Another drone's name, for messages about it. */
+  nameOf(id: number) {
+    return this.conn.drones.find((d) => d.id === id)?.name ?? `Drone ${id}`
+  }
+
   /** The bridge has this drone (it's in the status). */
   get known() {
     return this._info !== null
@@ -576,6 +657,9 @@ export class DroneLink implements DroneSource {
   onController(listener: (name: string | null) => void) {
     return this.controllerListeners.add(listener)
   }
+  onTraffic(listener: (t: DroneTraffic | null) => void) {
+    return this.trafficListeners.add(listener)
+  }
   /** Problems the bridge reports outside a command reply (e.g. keyboard flying refused). */
   onNotice(listener: (message: string) => void) {
     return this.noticeListeners.add(listener)
@@ -607,9 +691,14 @@ export class DroneLink implements DroneSource {
     const controller = this.controller
     this._info = info
     const route = parseBridgeRoute(info?.route)
-    if (JSON.stringify(route) !== JSON.stringify(this._route)) {
+    if (!sameRoute(route, this._route)) {
       this._route = route
       this.routeListeners.emit(route)
+    }
+    const traffic = parseTraffic(info?.traffic)
+    if (JSON.stringify(traffic) !== JSON.stringify(this._traffic)) {
+      this._traffic = traffic
+      this.trafficListeners.emit(traffic)
     }
     if (this.controller !== controller) this.controllerListeners.emit(this.controller)
     this.refreshStatus()

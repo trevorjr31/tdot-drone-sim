@@ -11,6 +11,8 @@ export type DronePickerItem = {
   controller: string | null
   /** This pilot is flying it. */
   mine: boolean
+  /** Keeping clear of another drone: giving way (climbing) or stopped for it. */
+  traffic: { with: number; action: 'climbing' | 'holding' } | null
 }
 
 type Props = {
@@ -33,7 +35,7 @@ export function DronePicker({ drones, selectedId, onSelect }: Props) {
           className={`drone-picker__item${d.id === selectedId ? ' is-selected' : ''}`}
           aria-pressed={d.id === selectedId}
           onClick={() => onSelect(d.id)}
-          title={`View ${d.name}`}
+          title={`View ${d.name}${d.traffic ? ` (${trafficText(d, drones)})` : ''}`}
         >
           <span className={`drone-picker__name drone-panel__status is-${d.status}`}>
             <span className="drone-panel__dot" aria-hidden />
@@ -49,8 +51,15 @@ export function DronePicker({ drones, selectedId, onSelect }: Props) {
   )
 }
 
+/** "Giving way to Drone 2" / "Stopped for Drone 2" (the picker only has room for the first words). */
+function trafficText(d: DronePickerItem, all: DronePickerItem[]): string {
+  const other = all.find((o) => o.id === d.traffic?.with)?.name ?? `Drone ${d.traffic?.with}`
+  return `${d.traffic?.action === 'climbing' ? 'Giving way to' : 'Stopped for'} ${other}`
+}
+
 function stateText(d: DronePickerItem): string {
   if (d.status !== 'connected') return d.status === 'px4-offline' ? 'PX4 not running' : 'Offline'
   const battery = d.battery === null ? '' : ` · ${Math.round(d.battery * 100)}%`
+  if (d.traffic) return `${d.traffic.action === 'climbing' ? 'Giving way' : 'Stopped'}${battery}`
   return `${d.inAir ? (d.flightMode ?? 'Flying') : 'Landed'}${battery}`
 }

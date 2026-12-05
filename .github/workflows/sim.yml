@@ -57,7 +57,7 @@ jobs:
           cache-to: type=gha,scope=px4-bridge,mode=max,ignore-error=true
 
       - name: Bridge unit tests (routes in words with a fake Claude client, route points, users and logins)
-        run: docker run --rm --entrypoint python tdot/px4-bridge:dev -m unittest compose_test route_test store_test -v
+        run: docker run --rm --entrypoint python tdot/px4-bridge:dev -m unittest compose_test route_test store_test traffic_test -v
 
       # The bridge uploads the City of Toronto boundary to PX4 as a geofence; generate just that file.
       - uses: actions/setup-node@v7
@@ -101,6 +101,9 @@ jobs:
           printf 'e2e-password\n' | docker compose exec -T bridge python users.py add e2e-pilot --password-stdin
           printf 'e2e-password\n' | docker compose exec -T bridge python users.py add e2e-viewer --role viewer --password-stdin
           docker run --rm --network container:tdot-bridge -v "$PWD/sim/tools:/tools:ro" tdot/sim-tools python -u /tools/bridge_test.py
+
+      - name: Keeping drones apart (drones 2 and 3)
+        run: docker run --rm --network container:tdot-bridge -v "$PWD/sim/tools:/tools:ro" tdot/sim-tools python -u /tools/traffic_flight_test.py
 
       - name: Logs (on failure)
         if: failure()

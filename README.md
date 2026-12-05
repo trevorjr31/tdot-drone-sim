@@ -1,6 +1,6 @@
 # TDot Drone Sim
 
-A drone simulator over a photorealistic 3D Toronto: a React and CesiumJS app showing Google's 3D tiles, flying a PX4 autopilot (SITL, in Docker) through a Python MAVSDK bridge. Fly it with the keyboard, or plan multi-stop routes that go round buildings too tall to cross, with distance, time and battery estimates, using City of Toronto building data. Routes are flown by PX4 itself as missions, so they carry on if the browser closes. They can also be described in words ("fly to the nearest hospital, circle it, then come home"): Claude turns the text into steps, and the app plans them. A geofence, a realistic battery and a building-aware Return home keep it safe.
+A drone simulator over a photorealistic 3D Toronto: a React and CesiumJS app showing Google's 3D tiles, flying a PX4 autopilot (SITL, in Docker) through a Python MAVSDK bridge. Fly it with the keyboard, or plan multi-stop routes that go round buildings too tall to cross, with distance, time and battery estimates, using City of Toronto building data. Routes are flown by PX4 itself as missions, so they carry on if the browser closes. They can also be described in words ("fly to the nearest hospital, circle it, then come home"): Claude turns the text into steps, and the app plans them. A geofence, a realistic battery and a building-aware Return home keep it safe. Three drones fly at once, each taken over by one pilot, and the bridge keeps them apart: routes that would meet are refused (or start once the way is clear), and in the air one drone gives way to another.
 
 ![Plan a route over downtown Toronto: recent places in the search, the drone taking off](docs/screenshots/plan-a-route.png)
 
@@ -73,6 +73,31 @@ The sim settings are shared by all three.
 In the app, the picker above the drone card switches which drone you're looking at: the
 camera, the card and the readouts follow it, and each drone keeps its own planning and
 flight state while you look at another. Each drone has its name floating over it.
+
+### Keeping the drones apart
+
+The bridge keeps the drones from meeting, whoever is flying them
+([sim/bridge/traffic.py](sim/bridge/traffic.py)). Apart means 15 m sideways or 10 m in
+height.
+
+- **Before a route**: the bridge works out where the new route will take the drone, second
+  by second (at the sim settings' speeds), against where the other drones will be (their
+  routes, or where they are). A route that would meet one is refused, saying which drone
+  and when. If waiting would let the other pass, the card offers **Start in 30 s, after
+  Drone 2**: the route then waits (with a countdown, and **Cancel the route**), is checked
+  again and starts. If waiting won't help (a drone hovering on the way), plan it at
+  another height. The flight home is never refused.
+- **In the air**: five times a second the bridge looks 6 s ahead. If two drones are heading
+  for each other, one **gives way**: it stops and climbs 13 m out of the way (descends,
+  near the ceiling). A hovering drone gives way to a moving one, otherwise the one closing
+  in, otherwise the higher number. If they'd meet within 2.5 s, the other stops too. Each
+  carries on (its route, its fly-to, or back to where it was) once the other has passed.
+  The card and the picker say when a drone is giving way or stopped, and for which drone.
+- **Keyboard flying** is never moved by the bridge: it won't let you fly towards another
+  drone that's close (that part of the input is dropped; sideways and away still work),
+  and the other drone gives way.
+
+A pilot's own command (Pause, Take over controls, a fly-to) ends a hold straight away.
 
 ### Saved data
 
@@ -274,7 +299,7 @@ Each request costs roughly 1–3 cents (Opus 5.5 at $4 / $20 per million tokens 
 The bridge's unit tests for it use a fake client, no key needed:
 
 ```bash
-docker run --rm --entrypoint python tdot/px4-bridge:dev -m unittest compose_test route_test store_test -v
+docker run --rm --entrypoint python tdot/px4-bridge:dev -m unittest compose_test route_test store_test traffic_test -v
 ```
 
 (`route_test` checks the route points the bridge accepts for missions; `store_test` the
@@ -282,7 +307,7 @@ user accounts, password checks and sessions, and the `users.py` command.)
 
 ### Smoke tests
 
-Both check home is in Toronto, take off to 20 m and land. `flight_test.py` talks to PX4
+`flight_test.py` and `bridge_test.py` check home is in Toronto, take off to 20 m and land. `flight_test.py` talks to PX4
 directly over MAVLink; `bridge_test.py` goes through the bridge's WebSocket exactly as the
 browser does: it logs in (a command before logging in and a wrong password are refused, a
 viewer can't fly, the session token logs back in), checks all three drones report from
@@ -298,7 +323,13 @@ climbs into the 120 m ceiling and checks PX4 switches to Return, then crashes (m
 it must fall and disarm) and resets (back at home, geofence re-uploaded, return height back
 to the safe default):
 
-`bridge_test.py` logs in as two test users; add them once:
+`traffic_flight_test.py` uses drones 2 and 3 (drone 1 is left alone): a route through a
+hovering drone is refused (waiting won't help) and flown 20 m higher; a route that meets
+another drone's route is refused with a wait, then waits and flies; and two drones sent
+straight at each other at the same height: one gives way, they never get close, and both
+arrive. It resets both at the end.
+
+`bridge_test.py` and `traffic_flight_test.py` log in as two test users; add them once:
 
 ```bash
 printf 'e2e-password\n' | docker compose exec -T bridge python users.py add e2e-pilot --password-stdin
@@ -311,6 +342,9 @@ docker run --rm --network container:tdot-bridge -v "$PWD/sim/tools:/tools:ro" \
 
 docker run --rm --network container:tdot-bridge -v "$PWD/sim/tools:/tools:ro" \
   python:3.12-slim sh -c "pip install -q -r /tools/requirements.txt && python /tools/bridge_test.py"
+
+docker run --rm --network container:tdot-bridge -v "$PWD/sim/tools:/tools:ro" \
+  python:3.12-slim sh -c "pip install -q -r /tools/requirements.txt && python /tools/traffic_flight_test.py"
 ```
 
 They use `mavsdk-grpc`, MAVSDK-Python's established API (the plain `mavsdk` package
@@ -356,6 +390,6 @@ GitHub Actions ([.github/workflows](.github/workflows)):
 | Workflow | Runs on | Does |
 |---|---|---|
 | Frontend | changes under `frontend/` | lint, type-check, unit tests, production build |
-| Flight sim | changes under `sim/` or `docker-compose.yml`, or manually | builds PX4 + bridge, fetches the geofence boundary, runs both smoke tests |
+| Flight sim | changes under `sim/` or `docker-compose.yml`, or manually | builds PX4 + bridge, fetches the geofence boundary, runs the bridge's unit tests and the smoke tests |
 
 Dependabot opens weekly update PRs for npm, pip, the Docker base image and the Actions.

@@ -18,19 +18,22 @@ Once logged in (drone messages carry "droneId", see "Drones" below):
   server → client  {"type": "status", "config": {...SimConfig}, "ai": bool,
                     "drones": [{"id", "name", "px4Connected": bool, "px4Version": str|null, "geofence": {...},
                                 "returnAltM": number|null, "returnPathPoints": n, "resetting": bool,
-                                "route": {"id", "current", "total", "state"}|null,   (see "Routes" below)
-                                "controller": str|null}, ...]}                     (the pilot flying it)
+                                "route": {"id", "current", "total", "state", "startsInS"?}|null,  (see "Routes")
+                                "controller": str|null,                            (the pilot flying it)
+                                "traffic": {"with": n, "action": "climbing"|"holding"}|null}, ...]}  (see "Traffic")
                    {"type": "state",  "droneId": n, "state": {...DroneState...}}   (RATE_HZ, each drone)
-                   {"type": "ack",    "id": str, "ok": bool, "error": str|null, "plan"?: {...}}  (plan: composeRoute)
+                   {"type": "ack",    "id": str, "ok": bool, "error": str|null, "plan"?: {...},  (plan: composeRoute)
+                    "traffic"?: {"droneId": n, "atS": n, "waitS": n|null}}  (a flyRoute refused: see "Traffic")
                    {"type": "notice", "level": "error", "droneId": n, "message": str}   (e.g. offboard refused)
   client → server  {"type": "command", "id": str, "droneId": n,   (not for config / composeRoute)
                     "action": "claim"|"release"|"takeoff"|"land"|"rtl"|"hold"|"arm"|"disarm"|"goto"|"crash"|"reset"
-                              |"returnAlt"|"returnPath"|"config"|"composeRoute"|"flyRoute"|"pauseRoute"|"resumeRoute",
+                              |"returnAlt"|"returnPath"|"config"|"composeRoute"|"flyRoute"|"pauseRoute"|"resumeRoute"|"cancelRoute",
                     "altitudeM"?: number, "lat"?: number, "lon"?: number, "relAltM"?: number,
                     "config"?: {...some SimConfig fields},
                     "points"?: [{"lat", "lon", "relAltM"}, ...],  (returnPath: drone → home)
                     "text"?: str, "context"?: {...},  (composeRoute: the pilot's words, see compose.py)
-                    "routeId"?: str, "points"?: [...]}  (flyRoute: the route's points, see route.py)
+                    "routeId"?: str, "points"?: [...],  (flyRoute: the route's points, see route.py)
+                    "waitS"?: n, "ignoreTraffic"?: bool}  (flyRoute: start later; skip the traffic check)
                    {"type": "velocity", "droneId": n, "forwardMs": n, "rightMs": n, "downMs": n, "yawRateDegS": n}
                      Keyboard flying: body-frame velocity, sent ~10 Hz while keys are held.
                      The bridge switches PX4 to offboard mode and streams the setpoint. If the
@@ -92,11 +95,25 @@ so the defaults apply, and it sets them all again on every connect anyway.
 Routes: the app plans and checks a route, then sends "flyRoute" with its points; the bridge
 uploads them to PX4 as one mission and starts it (route.py), so PX4 flies the whole route
 itself, whether or not the app stays open. The status's "route" says which point PX4 is
-flying to ("current" of "total", 0-based) and its state: "flying", "paused" ("pauseRoute":
+flying to ("current" of "total", 0-based) and its state: "waiting" (to start; see "Traffic"), "flying", "paused" ("pauseRoute":
 PX4 holds; "resumeRoute" carries on), "done" (the last point reached), or "stopped" (another
 command, keyboard flying, or PX4 itself, e.g. a low-battery Return, took over). While a
 route is loaded PX4's Return follows it backwards (RTL_TYPE 2), its legs being clear of the
 buildings; the return path replaces it once the route is over, and landing clears it.
+
+Traffic: the bridge keeps the drones apart (traffic.py), whoever flies them. A new route is
+checked against where the other drones will be (their routes, at the sim config's speeds,
+or where they are): one that would meet another is refused with when and with whom, and
+the wait that would let it pass ("waitS": null if waiting won't help, e.g. a drone hovering
+on the way). Sent again with that "waitS", the route waits (state "waiting", "startsInS"),
+is checked again, then starts ("cancelRoute" cancels it meanwhile). The flight home sends "ignoreTraffic": it mustn't be refused.
+In the air, every 1/TRAFFIC_HZ s it looks LOOKAHEAD_S ahead for two drones getting within
+H_SEP_M sideways and V_SEP_M in height: one gives way (a hovering one, else the one closing
+in, else the higher id), stopping and stepping SIDESTEP_M up (down near the ceiling); if
+they'd meet within EMERGENCY_S the other stops too. Each carries on (its route, fly-to, or
+back to where it was) once the other is past. Keyboard flying is never moved: what would
+close on another drone is taken out of the pilot's velocity, and the other drone gives way.
+The status's "traffic" says what a drone is doing about it. A pilot's command ends it.
 
 Login: accounts are in the bridge's SQLite file (store.py), managed with users.py in the
 container. A login checks the password and returns a session token, which the app saves
@@ -132,12 +149,14 @@ from websockets.exceptions import ConnectionClosed
 
 import compose
 import store
-from drone import RATE_HZ, Drone
+import traffic
+from drone import RATE_HZ, Drone, TrafficConflict
 
 # The drones, "id:name:MAVLink address,…" (docker-compose.yml sets three).
 DRONES = os.environ.get("DRONES", "1:Drone 1:udpin://0.0.0.0:14540")
 # A drone stays with its pilot this long after their last connection closes (a reload keeps it).
 CLAIM_GRACE_S = 30.0
+TRAFFIC_HZ = 5.0  # in-flight separation checks (see watch_traffic)
 # Login (see "Login" in the docstring).
 AUTH_TIMEOUT_S = 60.0
 AUTH_FAIL_DELAY_S = 1.0
@@ -268,6 +287,8 @@ class Bridge:
         self.drones: dict[int, Drone] = {i: Drone(self, i, name, url) for i, name, url in drones}
         # Who controls each drone: {drone id: {"user": name, "awaySince": monotonic time or None}}.
         self.claims: dict[int, dict] = {}
+        # Shared local frame for separation checks: city hall, where the homes are.
+        self.frame = traffic.Frame(43.65255, -79.38330)
 
     # --- sim config -------------------------------------------------------------
 
@@ -437,6 +458,61 @@ class Bridge:
                 elif claim["awaySince"] is not None and now - claim["awaySince"] > CLAIM_GRACE_S:
                     self.release(drone, f"gone for {CLAIM_GRACE_S:.0f} s")
 
+    async def watch_traffic(self) -> None:
+        """
+        Keeps the drones apart in flight (traffic.py), TRAFFIC_HZ: for a pair heading for each
+        other one gives way (stops and steps up or down); with a meeting very close, the other
+        stops too. Each carries on once the other has passed. Keyboard flying is filtered instead
+        (Drone.keep_clear), so it's never moved; the other drone gives way to it.
+        """
+        while True:
+            await asyncio.sleep(1 / TRAFFIC_HZ)
+            try:
+                self.check_traffic()
+            except Exception:  # noqa: BLE001 - never let the guard die
+                log.exception("Traffic check failed")
+
+    def check_traffic(self) -> None:
+        tracked = {d.id: d for d in self.drones.values() if d.tracked}
+        now = time.monotonic()
+        motion = {i: d.local() for i, d in tracked.items()}
+        in_conflict: set[int] = set()
+        for a, b, ttc in traffic.conflicts(motion):
+            da, db = tracked[a], tracked[b]
+            if not (da.s["inAir"] or db.s["inAir"]):
+                continue
+            in_conflict.update((a, b))
+            y = traffic.who_yields(a, *motion[a], b, *motion[b])
+            yielder, other = (da, db) if y == a else (db, da)
+            if not yielder.s["inAir"] or yielder.offboard_active:
+                yielder, other = other, yielder
+            if not yielder.s["inAir"] or yielder.offboard_active:
+                continue  # nothing the guard can move: keyboard flying is filtered instead
+            if yielder.traffic is None:
+                asyncio.create_task(yielder.give_way(other.id))
+            if (
+                ttc < traffic.EMERGENCY_S
+                and other.traffic is None
+                and other.s["inAir"]
+                and not other.offboard_active
+                and traffic.closing_speed(motion[other.id][0], motion[other.id][1], motion[yielder.id][0]) > traffic.CLOSING_MS
+            ):
+                asyncio.create_task(other.stop_for(yielder.id))
+        for d in tracked.values():
+            t = d.traffic
+            if t is None or d.id in in_conflict:
+                d.traffic_clear_since = None
+                continue
+            o = tracked.get(t["with"])
+            if o is not None and not traffic.has_passed(*motion[d.id], *motion[o.id], stepped=t["action"] == "climbing"):
+                d.traffic_clear_since = None
+                continue
+            if d.traffic_clear_since is None:
+                d.traffic_clear_since = now
+            elif now - d.traffic_clear_since >= traffic.CLEAR_S:
+                d.traffic_clear_since = None
+                asyncio.create_task(d.carry_on())
+
     # --- connections ------------------------------------------------------------
 
     async def handle_client(self, ws: ServerConnection) -> None:
@@ -513,6 +589,8 @@ class Bridge:
                 level("Command for %s: %s", drone.name, action)
                 await drone.run_command(action, msg)
         except Exception as e:  # noqa: BLE001 - report the refusal (PX4's or ours) back to the user
+            if isinstance(e, TrafficConflict):
+                reply["traffic"] = e.detail()
             if not isinstance(e, (ValueError, compose.ComposeError)):
                 log.warning("Command %s failed: %s", action, e)
             reply.update(ok=False, error=str(e))
@@ -530,6 +608,7 @@ async def main() -> None:
     async with serve(bridge.handle_client, WS_HOST, WS_PORT):
         log.info("WebSocket listening on ws://%s:%d", WS_HOST, WS_PORT)
         asyncio.create_task(bridge.watch_sessions())
+        asyncio.create_task(bridge.watch_traffic())
         for d in bridge.drones.values():
             await d.run_px4()
         await bridge.broadcast_state()

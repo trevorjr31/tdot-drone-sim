@@ -13,6 +13,7 @@ import {
   type RouteBattery,
   type RouteCheckInfo,
   type RouteProgress,
+  type TrafficOffer,
 } from '../drone/useDrone'
 
 type Props = {
@@ -39,6 +40,11 @@ type Props = {
     /** Command currently waiting for PX4's answer. */
     busy: Px4Command | null
     error: string | null
+    /** The route just refused meets another drone: "Start in X" sends it again with the wait. */
+    trafficOffer: TrafficOffer | null
+    onStartLater: () => void
+    /** Keeping clear of another drone right now (the bridge's in-flight guard). */
+    traffic: { action: 'climbing' | 'holding'; droneName: string } | null
     onCommand: (action: Px4Command, params?: Px4CommandParams) => void
 
     // Pre-flight
@@ -89,6 +95,8 @@ type Props = {
     /** Pause the route (PX4 holds where it is) and carry on with it. */
     onPauseRoute: () => void
     onResumeRoute: () => void
+    /** Cancel a route that's waiting to start. */
+    onCancelRoute: () => void
     /** Fly home on autopilot, round tall buildings, then land (the Return button). */
     onReturnHome: () => void
 
@@ -171,10 +179,22 @@ export function DronePanel(props: Props) {
       {open && (
         <div className="drone-panel__body">
           <Status {...p} ready={ready} />
+          {p.traffic && (
+            <div className="drone-panel__traffic" role="status">
+              {p.traffic.action === 'climbing'
+                ? `Giving way to ${p.traffic.droneName}: stepping out of its way, then carrying on.`
+                : `Stopped for ${p.traffic.droneName}: carrying on once it has passed.`}
+            </div>
+          )}
           {body}
           {p.error && !props.crashed && (
             <div className="drone-panel__error" role="alert">
               {p.error}
+              {p.trafficOffer && p.mine && (
+                <button type="button" className="btn btn--block" onClick={p.onStartLater} disabled={p.busy !== null}>
+                  Start in {formatDuration(p.trafficOffer.waitS)}, after {p.trafficOffer.droneName}
+                </button>
+              )}
             </div>
           )}
           {p.mine && (
@@ -600,6 +620,8 @@ function Autopilot(p: Props['px4']) {
   const round = r?.detour && ', round tall buildings'
   const status = !r ? (
     <>Flying…</>
+  ) : r.startsInS !== null ? (
+    <>Waiting to start, to let another drone pass: {formatDuration(r.startsInS)}…</>
   ) : r.paused ? (
     <>Paused: holding where it is.</>
   ) : r.returning ? (
@@ -649,7 +671,11 @@ function Autopilot(p: Props['px4']) {
       )}
       <BatteryWarning battery={p.battery} config={p.simConfig} />
       {!r?.returning && <ReturnWarning plan={p.returnPlan} />}
-      {r && r.phase !== 'arrived' && (
+      {r?.startsInS != null ? (
+        <button type="button" className="btn btn--block" onClick={p.onCancelRoute} disabled={p.busy === 'cancelRoute'}>
+          Cancel the route
+        </button>
+      ) : r && r.phase !== 'arrived' && (
         <button
           type="button"
           className="btn btn--block"
@@ -659,9 +685,11 @@ function Autopilot(p: Props['px4']) {
           {r.paused ? 'Carry on' : 'Pause'}
         </button>
       )}
-      <button type="button" className="btn btn--primary btn--block" onClick={p.onTakeOver} disabled={p.busy === 'hold'}>
-        Take over controls
-      </button>
+      {r?.startsInS == null && (
+        <button type="button" className="btn btn--primary btn--block" onClick={p.onTakeOver} disabled={p.busy === 'hold'}>
+          Take over controls
+        </button>
+      )}
       <div className="drone-panel__hint">
         PX4 flies the whole route itself, even if this page closes. Taking over stops it (the drone holds where it is) and
         gives you the controls.
