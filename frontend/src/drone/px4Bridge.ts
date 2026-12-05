@@ -211,7 +211,18 @@ const COMMAND_TIMEOUT_MS = 30_000
 const COMPOSE_TIMEOUT_MS = 150_000
 
 /** What the app tells Claude about the drone along with the pilot's words. */
-export type ComposeContext = { inAir: boolean; relAltM: number; plannerAltM: number; ceilingM: number }
+/** A drone, as Claude is told about it when planning (to split "drone 1 …, drone 2 …"). */
+export type ComposeDrone = { id: number; name: string; inAir: boolean; relAltM: number }
+
+export type ComposeContext = {
+  inAir: boolean
+  relAltM: number
+  plannerAltM: number
+  ceilingM: number
+  /** The drone being planned for (a route that names no drone is for it). */
+  droneId: number
+  drones: ComposeDrone[]
+}
 
 export const DEFAULT_BRIDGE_URL = import.meta.env.VITE_BRIDGE_URL?.trim() || 'ws://localhost:8765'
 
@@ -613,6 +624,14 @@ export class DroneLink implements DroneSource {
   /** Keeping clear of another drone right now (the bridge's in-flight guard), or null. */
   get traffic() {
     return this._traffic
+  }
+
+  /** Every drone the bridge has, with where it is, for Claude's context. */
+  fleetInfo(): ComposeDrone[] {
+    return this.conn.drones.map((d) => {
+      const s = this.conn.drone(d.id).latest
+      return { id: d.id, name: d.name, inAir: s?.inAir ?? false, relAltM: Math.round(s?.relAltM ?? 0) }
+    })
   }
 
   /** Another drone's name, for messages about it. */

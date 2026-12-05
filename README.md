@@ -1,6 +1,6 @@
 # TDot Drone Sim
 
-A drone simulator over a photorealistic 3D Toronto: a React and CesiumJS app showing Google's 3D tiles, flying a PX4 autopilot (SITL, in Docker) through a Python MAVSDK bridge. Fly it with the keyboard, or plan multi-stop routes that go round buildings too tall to cross, with distance, time and battery estimates, using City of Toronto building data. Routes are flown by PX4 itself as missions, so they carry on if the browser closes. They can also be described in words ("fly to the nearest hospital, circle it, then come home"): Claude turns the text into steps, and the app plans them. A geofence, a realistic battery and a building-aware Return home keep it safe. Three drones fly at once, each taken over by one pilot, and the bridge keeps them apart: routes that would meet are refused (or start once the way is clear), and in the air one drone gives way to another.
+A drone simulator over a photorealistic 3D Toronto: a React and CesiumJS app showing Google's 3D tiles, flying a PX4 autopilot (SITL, in Docker) through a Python MAVSDK bridge. Fly it with the keyboard, or plan multi-stop routes that go round buildings too tall to cross, with distance, time and battery estimates, using City of Toronto building data. Routes are flown by PX4 itself as missions, so they carry on if the browser closes. They can also be described in words ("fly to the nearest hospital, circle it, then come home"), for one drone or several at once ("drone 1 to Osgoode Hall, drone 2 circles City Hall"): Claude turns the text into steps, and the app plans them. A geofence, a realistic battery and a building-aware Return home keep it safe. Three drones fly at once, each taken over by one pilot, and the bridge keeps them apart: routes that would meet are refused (or start once the way is clear), and in the air one drone gives way to another.
 
 ![Plan a route over downtown Toronto: recent places in the search, the drone taking off](docs/screenshots/plan-a-route.png)
 
@@ -287,15 +287,30 @@ radius, hover for 10 seconds, then come home" flew as asked and landed at home.
 See [sim/bridge/compose.py](sim/bridge/compose.py) (the request and its JSON schema) and
 [frontend/src/drone/routeCompose.ts](frontend/src/drone/routeCompose.ts) (steps → route).
 
+**Several drones in one sentence.** Claude is told which drones there are and which one
+you're planning from, and answers with a route per drone. A request that names no drone
+is for the one you're planning; one that names drones ("drone 1 to Osgoode Hall, drone 2
+fly 100 m west, drone 3 fly 60 m east", "the other two", "all three") gets a route each.
+Each drone's part goes into its own planner, checked against the buildings as usual (open
+that drone in the picker to see or change it), and a **Plan for N drones** card lists them
+with distance and time. **Start all** takes control of the free drones and starts them one
+after another, each high enough for its destination. The bridge checks each against the
+routes already started (see "Keeping the drones apart"): one that would meet another waits
+the time the bridge suggests, and the card says so ("Starts in 20 s, to let another drone
+pass"). A drone another pilot is flying is skipped. In the sim, the example above started
+drone 1 straight away and drones 2 and 3 after 20 s and 1 min, and they never needed to
+give way in the air. See
+[frontend/src/drone/useFleetPlan.ts](frontend/src/drone/useFleetPlan.ts).
+
 It needs an Anthropic API key, kept in the bridge (never in the browser). Without one the
 feature is off and everything else works as before:
 
 ```bash
 export ANTHROPIC_API_KEY=…      # or put ANTHROPIC_API_KEY=… in a .env file here (git-ignored)
-docker compose up -d --force-recreate bridge px4
+docker compose up -d --force-recreate bridge px4-1 px4-2 px4-3
 ```
 
-Each request costs roughly 1–3 cents (Opus 5.5 at $4 / $20 per million tokens in / out: a ~1.5k-token prompt, and a short answer plus its thinking).
+Each request costs roughly 1–3 cents (Opus 5.5 at $4 / $20 per million tokens in / out: a ~2.5k-token prompt, and a short answer plus its thinking).
 The bridge's unit tests for it use a fake client, no key needed:
 
 ```bash
@@ -318,7 +333,7 @@ right spot; a route from the ground without a take-off is refused), flies forwar
 with keyboard-style velocity messages, checks the hover and hand-back to Hold, flies to a
 point 60 m north, sets a return height and checks Return climbs to it before heading home,
 checks bad sim settings are refused and a good one is saved and reported,
-asks for a route in words (refused without an API key; with one, checks Claude plans it),
+asks for a route in words (refused without an API key; with one, checks Claude plans it, and gives a route each to two drones named in one sentence),
 climbs into the 120 m ceiling and checks PX4 switches to Return, then crashes (motors cut:
 it must fall and disarm) and resets (back at home, geofence re-uploaded, return height back
 to the safe default):

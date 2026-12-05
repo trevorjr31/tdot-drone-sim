@@ -212,16 +212,24 @@ async def main():
         await c.command("config", config={"keyboardMs": original})
         print(f"Sim config: cruise {c.config['cruiseMs']} m/s, battery {c.config['batteryMin']:.0f} min, ceiling {c.config['ceilingM']:.0f} m")
 
-        # Routes in words: without an API key the bridge says so; with one, Claude plans a simple route.
-        context = {"inAir": False, "relAltM": 0, "plannerAltM": 30, "ceilingM": 120}
+        # Routes in words: without an API key the bridge says so; with one, Claude plans a simple
+        # route for this drone, and splits one that names drones into a route each.
+        drones = [{"id": d["id"], "name": d["name"], "inAir": False, "relAltM": 0} for d in c.drones]
+        context = {"inAir": False, "relAltM": 0, "plannerAltM": 30, "ceilingM": 120, "droneId": DRONE_ID, "drones": drones}
         if not c.ai:
             await c.command("composeRoute", expect_refusal=True, text="go north 100 m then land", context=context)
         else:
             ack = await c.command("composeRoute", timeout=150, text="go north 100 m then land", context=context)
-            actions = [st["action"] for st in ack["plan"]["steps"]]
-            if actions != ["move", "land"]:
+            routes = [(r["droneId"], [st["action"] for st in r["steps"]]) for r in ack["plan"]["routes"]]
+            if routes != [(DRONE_ID, ["move", "land"])]:
                 sys.exit(f"FAIL: composeRoute planned {ack['plan']}")
             print(f"composeRoute: {ack['plan']['summary']}")
+            if len(drones) >= 3:
+                ack = await c.command("composeRoute", timeout=150, text="drone 2 go 50 m west, drone 3 hover for 20 seconds", context=context)
+                routes = sorted((r["droneId"], [st["action"] for st in r["steps"]]) for r in ack["plan"]["routes"])
+                if routes != [(2, ["move"]), (3, ["hover"])]:
+                    sys.exit(f"FAIL: composeRoute for two drones planned {ack['plan']}")
+                print(f"composeRoute for two drones: {ack['plan']['summary']}")
 
         # Let PX4 finish its pre-arm checks (GPS fix, home) before asking it to fly.
         await c.until(lambda: c.state.get("home") and c.state["flightMode"] != "Unknown", 60, "home position")

@@ -71,12 +71,16 @@ export type ComposeStep = {
   seconds: number | null
 }
 
+/** One drone's steps: `droneId` the drone (the bridge fills in the one planned for when Claude didn't name one). */
+export type ComposeRoute = { droneId: number | null; steps: ComposeStep[] }
+
 export type ComposePlan = {
   /** The plan restated in one plain sentence. */
   summary: string
   /** Things Claude needs the pilot to clear up first (no steps are flown while there are any). */
   questions: string[]
-  steps: ComposeStep[]
+  /** One route per drone the request named ("drone 1 to the CN Tower, drone 2 …"), or one for the drone planned for. */
+  routes: ComposeRoute[]
 }
 
 const STEP_KEYS = [
@@ -92,11 +96,29 @@ const STEP_KEYS = [
 export function parseComposePlan(raw: unknown): ComposePlan | null {
   if (!raw || typeof raw !== 'object') return null
   const r = raw as Record<string, unknown>
-  if (!Array.isArray(r.steps) || !Array.isArray(r.questions)) return null
+  if (!Array.isArray(r.routes) || !Array.isArray(r.questions)) return null
+  const routes: ComposeRoute[] = []
+  for (const route of r.routes) {
+    if (!route || typeof route !== 'object') return null
+    const o = route as Record<string, unknown>
+    const steps = parseSteps(o.steps)
+    if (!steps || !(o.droneId === null || o.droneId === undefined || Number.isInteger(o.droneId))) return null
+    if (routes.some((x) => x.droneId === (o.droneId ?? null))) return null
+    routes.push({ droneId: (o.droneId as number | null | undefined) ?? null, steps })
+  }
+  return {
+    summary: typeof r.summary === 'string' ? r.summary : '',
+    questions: r.questions.filter((q): q is string => typeof q === 'string'),
+    routes,
+  }
+}
+
+function parseSteps(raw: unknown): ComposeStep[] | null {
+  if (!Array.isArray(raw)) return null
   const oneOf = (v: unknown, list: readonly string[]) => v === null || v === undefined || (typeof v === 'string' && list.includes(v))
   const num = (v: unknown) => v === null || v === undefined || (typeof v === 'number' && Number.isFinite(v))
   const steps: ComposeStep[] = []
-  for (const s of r.steps) {
+  for (const s of raw) {
     if (!s || typeof s !== 'object') return null
     const t = s as Record<string, unknown>
     const ok =
@@ -111,11 +133,7 @@ export function parseComposePlan(raw: unknown): ComposePlan | null {
     if (!ok) return null
     steps.push(Object.fromEntries(STEP_KEYS.map((k) => [k, t[k] ?? null])) as ComposeStep)
   }
-  return {
-    summary: typeof r.summary === 'string' ? r.summary : '',
-    questions: r.questions.filter((q): q is string => typeof q === 'string'),
-    steps,
-  }
+  return steps
 }
 
 // --- What it compiles to ---
@@ -172,7 +190,7 @@ type Place = { centre: LatLon; label: string; radiusM: number; key: string }
  * Whether the route clears buildings, the ceiling and the battery is the planner's usual
  * check, done afterwards on the stops.
  */
-export async function compilePlan(plan: ComposePlan, start: ComposeStart, lookups: ComposeLookups): Promise<ComposeResult> {
+export async function compilePlan(plan: { steps: ComposeStep[] }, start: ComposeStart, lookups: ComposeLookups): Promise<ComposeResult> {
   const stops: FlyToTarget[] = []
   const circles: ComposedCircle[] = []
   const notes: string[] = []

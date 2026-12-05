@@ -18,7 +18,7 @@ import type { CrashSite } from './crash'
 import { useCollisions } from './useCollisions'
 import { loadMassingIndex, loadMassingTile, loadPlaces } from '../data/torontoData'
 import { namedPlace, nearestPlaces } from '../places/nearby'
-import { bendCircles, compilePlan, type ComposeLookups } from './routeCompose'
+import { bendCircles, compilePlan, type ComposeLookups, type ComposePlan, type ComposeStep } from './routeCompose'
 import { buildingName, type Building } from './collision'
 import { RouteSafety, type LatLon, type RouteCheck } from './routeSafety'
 import { pathLengthM } from './detour'
@@ -193,6 +193,21 @@ type Options = {
   pickLocation?: MapApi['pickLocation']
   /** Place search by name (the geocoder), for routes described in words. */
   searchPlace?: MapApi['searchGoogle']
+  /**
+   * A route described in words named other drones ("drone 1 to the CN Tower, drone 2 …"):
+   * hands the whole plan to the fleet (App), which loads each drone's part into its planner.
+   */
+  onFleetPlan?: (plan: ComposePlan, text: string) => void
+}
+
+/** How a route start went: started (after `waitS` seconds, if it had to wait for another drone), or why not. */
+export type StartResult = { ok: true; waitS: number | null } | { ok: false; error: string }
+
+export type StartOptions = {
+  /** Planned in the background (a fleet plan): fly at least as high as the destination needs. */
+  raiseToSafe?: boolean
+  /** Meets another drone's route: wait the time the bridge suggests instead of asking. */
+  autoWait?: boolean
 }
 
 /** A route described in words: asking Claude, its questions, a problem, or the route it made. */
@@ -224,7 +239,7 @@ function stopGroups(stops: FlyToTarget[]): FlyToTarget[][] {
  * commands, keyboard flying, fly-to, collisions and crash/reset. One per drone (useFleet
  * holds the connection); only a drone this pilot controls can be flown.
  */
-export function useDrone({ link, active, droneView, pickLocation, searchPlace }: Options) {
+export function useDrone({ link, active, droneView, pickLocation, searchPlace, onFleetPlan }: Options) {
   const px4 = link
   const [hud, setHud] = useState<HudInfo | null>(null)
   const [trailVisible, setTrailVisible] = useState(true)
@@ -274,6 +289,10 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
   const [trafficOffer, setTrafficOffer] = useState<(TrafficOffer & { start: () => void }) | null>(null)
   /** The last command's refusal (px4Command shows it; startRoute looks at its details). */
   const lastErrorRef = useRef<unknown>(null)
+  /** A fleet plan's part for this drone is only "come home" (flown on Start all). */
+  const homeOnlyRef = useRef(false)
+  /** returnHome, for callbacks defined before it. */
+  const returnHomeRef = useRef<() => Promise<void>>(async () => {})
   const [routeSafety, setRouteSafety] = useState<RouteSafety | null>(null)
   /** Battery level and minutes left (from the drain rate) while flying. */
   const [battery, setBattery] = useState<BatteryInfo | null>(null)
@@ -553,7 +572,9 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
     const i = stepIndex
     const step = steps[i]
     const phase = phaseOf(step, hud?.state.relAltM ?? 0)
-    const returning = routeRun.kind === 'return' || i >= routeRun.returnFrom
+    // The way home: the Return button's flight, or a route's "come home" ending once past its stops
+    // (a route that ends hovering or landing at its last stop is never "returning").
+    const returning = routeRun.kind === 'return' || (routeRun.ending === 'return' && i >= routeRun.returnFrom)
     // Count only the stops the user chose (not the way home): a detour's turning points
     // belong to the stop after them, a circle's points to the stop it starts at.
     const at = Math.min(stepStop(steps, i, stops.length), routeRun.homeFrom - 1)
@@ -641,9 +662,21 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
    * flown at a height that clears every building on it.
    */
   const startRoute = useCallback(
-    async (altM: number) => {
+    async (chosenAltM: number, opts: StartOptions = {}): Promise<StartResult> => {
       const s = stateRef.current
-      if (!routeStops.length || !s) return
+      const fail = (error: string): StartResult => {
+        setPx4Error(error)
+        return { ok: false, error }
+      }
+      if (!s) return fail('Waiting for the drone’s position.')
+      if (homeOnlyRef.current) {
+        // A planned "just come home" (from a fleet plan): fly home now.
+        homeOnlyRef.current = false
+        await returnHomeRef.current()
+        return { ok: true, waitS: null }
+      }
+      if (!routeStops.length) return fail('No route planned.')
+      let altM = chosenAltM
       // Recheck from exactly where the drone is now.
       const config = simConfigRef.current
       const start = { lat: s.lat, lon: s.lon, relAltM: s.relAltM, inAir: inAirRef.current }
@@ -652,29 +685,27 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
       const check = routeSafety ? await checkRoute(routeSafety, s, routeStops, config.ceilingM).catch(() => null) : null
       {
         if (check?.status === 'done') {
+          // Planned in the background (a fleet plan): no planner to pick a height, so go
+          // high enough for the destination.
+          if (opts.raiseToSafe) altM = Math.max(altM, Math.ceil(check.destMinSafeRelAltM))
           const problem = routeProblem(check, altM, config.ceilingM)
           if (problem) {
-            setPx4Error(
+            return fail(
               problem.kind === 'ceiling'
                 ? `This route needs ${problem.needM} m to clear the buildings on the way, above the ${config.ceilingM} m ceiling.`
-                : `Too low for the destination: it needs at least ${problem.needM} m.`,
-            )
-            return
+                : `Too low for the destination: it needs at least ${problem.needM} m.`)
           }
           legMinSafe = check.legMinSafeM
           path = check.path
           // Enough battery for the route and the flight home after it?
           if (routeEnding === 'land' && check.landOn) {
-            setPx4Error(`It would land on the roof of ${check.landOn.name ?? 'a building'} (${check.landOn.heightM} m): choose another last stop, or another ending.`)
-            return
+            return fail(`It would land on the roof of ${check.landOn.name ?? 'a building'} (${check.landOn.heightM} m): choose another last stop, or another ending.`)
           }
           const steps = routeSteps(start, path, legMinSafe, altM, routeEnding)
           const b = batteryFor(estimateRoute(start, steps, config), path, check, altM, s, config)
           if (!b.ok) {
-            setPx4Error(
-              `Not enough battery: this route and the flight home would leave ${pct(b.atHome)}, under the ${pct(b.reserve)} reserve.`,
-            )
-            return
+            return fail(
+              `Not enough battery: this route and the flight home would leave ${pct(b.atHome)}, under the ${pct(b.reserve)} reserve.`)
           }
         }
       }
@@ -685,8 +716,7 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
         const home: FlyToTarget = { lat: s.home.lat, lon: s.home.lon, label: 'Home' }
         const homePath = check?.status === 'done' ? check.homePath : [home]
         if (!homePath) {
-          setPx4Error('No way home round the buildings from the last stop: choose another ending.')
-          return
+          return fail('No way home round the buildings from the last stop: choose another ending.')
         }
         const homeLegs = check?.status === 'done' ? check.homeLegMinSafeM : [0]
         const last = path[path.length - 1]
@@ -697,22 +727,26 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
         returnFrom = joined.returnFrom
       }
       const { items, stepOf } = missionItems(start, plan.steps)
-      const fly = async (waitS?: number) => {
+      const fly = async (waitS?: number): Promise<StartResult> => {
         const id = crypto.randomUUID()
         if (!(await px4Command('flyRoute', { points: items, routeId: id, waitS }))) {
-          // Meets another drone: offer to start it once that one has passed.
+          // Meets another drone: start it once that one has passed (a fleet start does that
+          // straight away; otherwise it's offered).
           const err = lastErrorRef.current
           const conflict = err instanceof CommandError ? err.traffic : null
+          const message = err instanceof Error ? err.message : 'Refused'
+          if (conflict?.waitS && opts.autoWait && waitS === undefined) return fly(conflict.waitS)
           if (conflict?.waitS)
             setTrafficOffer({ droneName: px4.nameOf(conflict.droneId), waitS: conflict.waitS, start: () => void fly(conflict.waitS!) })
-          return
+          return { ok: false, error: message }
         }
         if (!start.inAir) droneView?.clearTrail()
         setAutopilot(true)
         lastRoute.current = { start: { lat: s.lat, lon: s.lon }, path }
         updateRun({ id, steps: plan.steps, stepOf, stops: plan.stops, altM, kind: 'route', ending: routeEnding, returnFrom, homeFrom: path.length })
+        return { ok: true, waitS: waitS ?? null }
       }
-      await fly()
+      return fly()
     },
     [routeStops, routeSafety, updateRun, routeEnding, px4Command, droneView, px4],
   )
@@ -794,6 +828,9 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
     const n = check.path.length
     updateRun({ id, steps, stepOf, stops: check.path, altM: RETURN_MIN_ALT_M, kind: 'return', ending: 'hover', returnFrom: 0, homeFrom: n })
   }, [routeSafety, px4Command, updateRun])
+  useEffect(() => {
+    returnHomeRef.current = returnHome
+  }, [returnHome])
 
   // Building collisions: PX4 doesn't know about buildings, so the app decides it crashed.
   // The drone is drawn falling from the impact point at the wall (never inside), and with
@@ -829,31 +866,22 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
    * where the drone will be), replacing any stops already planned. The usual route check,
    * preview and battery estimate then apply.
    */
-  const composeRoute = useCallback(
-    async (text: string) => {
+  /**
+   * Turns this drone's steps (from a route described in words) into a planned route in its
+   * planner: places looked up, circles laid out and bent round tall buildings. `fleet`:
+   * part of a plan for several drones (flown with Start all, so "just come home" waits too).
+   * Resolves whether it made a route.
+   */
+  const applyComposed = useCallback(
+    async (steps: ComposeStep[], text: string, summary: string, fleet = false): Promise<boolean> => {
       const s = stateRef.current
+      homeOnlyRef.current = false
       if (!s) {
         setCompose({ state: 'error', text, message: 'Waiting for the drone’s position.', problems: [] })
-        return
+        return false
       }
-      setCompose({ state: 'asking', text })
       const config = simConfigRef.current
-      let plan
-      try {
-        plan = await px4.composeRoute(text, {
-          inAir: inAirRef.current,
-          relAltM: Math.round(s.relAltM),
-          plannerAltM: planAltRef.current,
-          ceilingM: config.ceilingM,
-        })
-      } catch (e) {
-        setCompose({ state: 'error', text, message: e instanceof Error ? e.message : String(e), problems: [] })
-        return
-      }
-      if (plan.questions.length) {
-        setCompose({ state: 'questions', text, questions: plan.questions })
-        return
-      }
+      if (fleet && !autopilot) setMission('route')
       const lookups: ComposeLookups = {
         findPlace: async (name) => {
           if (!searchPlace) return null
@@ -873,23 +901,31 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
       const home = s.home ?? { lat: s.lat, lon: s.lon }
       let result
       try {
-        result = await compilePlan(plan, { lat: s.lat, lon: s.lon, headingDeg: s.headingDeg, home, ceilingM: config.ceilingM }, lookups)
+        result = await compilePlan({ steps }, { lat: s.lat, lon: s.lon, headingDeg: s.headingDeg, home, ceilingM: config.ceilingM }, lookups)
       } catch (e) {
         setCompose({ state: 'error', text, message: `Couldn't look up the places: ${e instanceof Error ? e.message : e}`, problems: [] })
-        return
+        return false
       }
       if (!result.ok) {
         setCompose({ state: 'error', text, message: "Couldn't make that into a route:", problems: result.problems })
-        return
+        return false
       }
       const { route } = result
       if (!route.stops.length) {
         // Only "go home".
-        if (inAirRef.current) {
-          setCompose({ state: 'idle' })
-          void returnHome()
-        } else setCompose({ state: 'error', text, message: 'The drone is already home.', problems: [] })
-        return
+        if (!inAirRef.current) {
+          setCompose({ state: 'error', text, message: 'The drone is already home.', problems: [] })
+          return false
+        }
+        if (fleet) {
+          setRouteStops([])
+          homeOnlyRef.current = true
+          setCompose({ state: 'done', text, summary, notes: ['Flies home.'] })
+          return true
+        }
+        setCompose({ state: 'idle' })
+        void returnHomeRef.current()
+        return true
       }
       // Circles passing right beside a building too tall to cross under the ceiling bend
       // round it (see bendCircles) instead of the route being refused.
@@ -902,7 +938,7 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
         )
         if (!bent) {
           setCompose({ state: 'error', text, message: 'Tall buildings stand all round that circle; try a wider one.', problems: [] })
-          return
+          return false
         }
         if (bent.bent) route.notes.push('The circle bends round tall buildings beside it.')
         stops = bent.stops
@@ -910,9 +946,60 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
       setRouteStops(stops)
       if (route.altM !== null) setComposedAltM((prev) => ({ altM: route.altM!, id: (prev?.id ?? 0) + 1 }))
       setRouteEnding(route.ending)
-      setCompose({ state: 'done', text, summary: plan.summary, notes: route.notes })
+      setCompose({ state: 'done', text, summary, notes: route.notes })
+      return true
     },
-    [px4, searchPlace, routeSafety, returnHome],
+    [searchPlace, routeSafety, autopilot],
+  )
+
+  /**
+   * A route described in words: asks Claude (through the bridge), then plans it here, or,
+   * when the words name other drones, hands the plan to the fleet (onFleetPlan).
+   */
+  const composeRoute = useCallback(
+    async (text: string) => {
+      const s = stateRef.current
+      if (!s) {
+        setCompose({ state: 'error', text, message: 'Waiting for the drone’s position.', problems: [] })
+        return
+      }
+      setCompose({ state: 'asking', text })
+      const config = simConfigRef.current
+      let plan
+      try {
+        plan = await px4.composeRoute(text, {
+          inAir: inAirRef.current,
+          relAltM: Math.round(s.relAltM),
+          plannerAltM: planAltRef.current,
+          ceilingM: config.ceilingM,
+          droneId: px4.id,
+          drones: px4.fleetInfo(),
+        })
+      } catch (e) {
+        setCompose({ state: 'error', text, message: e instanceof Error ? e.message : String(e), problems: [] })
+        return
+      }
+      if (plan.questions.length) {
+        setCompose({ state: 'questions', text, questions: plan.questions })
+        return
+      }
+      const only = plan.routes.length === 1 ? plan.routes[0] : null
+      if (only && (only.droneId === null || only.droneId === px4.id)) {
+        await applyComposed(only.steps, text, plan.summary)
+        return
+      }
+      if (!plan.routes.length) {
+        setCompose({ state: 'error', text, message: 'Claude found nothing to fly in that.', problems: [] })
+        return
+      }
+      if (!onFleetPlan) {
+        setCompose({ state: 'error', text, message: 'That names other drones: plan it from one of them.', problems: [] })
+        return
+      }
+      setCompose({ state: 'idle' })
+      onFleetPlan(plan, text)
+    },
+    [px4, applyComposed, onFleetPlan],
   )
 
   return {
@@ -993,6 +1080,17 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace }:
     mine,
     /** Keeping clear of another drone right now (for the drone picker). */
     traffic,
+    /** For a plan for several drones (App's fleet plan). */
+    fleet: {
+      /** Load this drone's steps into its planner. */
+      applyComposed: (steps: ComposeStep[], text: string, summary: string) => applyComposed(steps, text, summary, true),
+      /** Take control (resolves once the bridge agrees). */
+      claim: () => px4.claim(),
+      /** Start the planned route: high enough for its destination, waiting for other drones if it must. */
+      start: () => startRoute(composedAltM?.altM ?? planAltRef.current, { raiseToSafe: true, autoWait: true }),
+      /** Drop the plan (back to the pre-flight choice, or the controls in the air). */
+      cancel: backToChoose,
+    },
     trailVisible,
     /** Return home's building-aware height (for Settings). */
     returnPlan,

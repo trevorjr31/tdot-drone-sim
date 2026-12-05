@@ -11,7 +11,6 @@ import {
   parseComposePlan,
   directionBearing,
   type ComposeLookups,
-  type ComposePlan,
   type ComposeStart,
   type ComposeStep,
 } from './routeCompose'
@@ -59,9 +58,9 @@ function step(action: ComposeStep['action'], fields: Partial<ComposeStep> = {}):
     ...fields,
   }
 }
-const plan = (...steps: ComposeStep[]): ComposePlan => ({ summary: '', questions: [], steps })
+const plan = (...steps: ComposeStep[]) => ({ steps })
 
-async function compiled(p: ComposePlan, l = lookups(), s = START) {
+async function compiled(p: { steps: ComposeStep[] }, l = lookups(), s = START) {
   const result = await compilePlan(p, s, l)
   if (!result.ok) throw new Error(result.problems.join('; '))
   return result.route
@@ -259,24 +258,34 @@ describe('compilePlan', () => {
 describe('parseComposePlan', () => {
   it('accepts a plan from the bridge, filling missing fields with null', () => {
     const p = parseComposePlan({
-      summary: 'Go north.',
+      summary: 'Drone 1 goes north; drone 3 hovers.',
       questions: [],
-      steps: [{ action: 'move', direction: 'north', distance: 100, unit: 'm' }],
+      routes: [
+        { droneId: 1, steps: [{ action: 'move', direction: 'north', distance: 100, unit: 'm' }] },
+        { droneId: 3, steps: [{ action: 'hover', seconds: 30 }] },
+      ],
     })
     expect(p).toEqual({
-      summary: 'Go north.',
+      summary: 'Drone 1 goes north; drone 3 hovers.',
       questions: [],
-      steps: [step('move', { direction: 'north', distance: 100, unit: 'm' })],
+      routes: [
+        { droneId: 1, steps: [step('move', { direction: 'north', distance: 100, unit: 'm' })] },
+        { droneId: 3, steps: [step('hover', { seconds: 30 })] },
+      ],
     })
   })
 
   it('rejects anything with a value the app does not know', () => {
+    const one = (steps: unknown[]) => ({ routes: [{ droneId: 1, steps }], questions: [] })
     expect(parseComposePlan(null)).toBeNull()
-    expect(parseComposePlan({ steps: [], questions: 'x' })).toBeNull()
-    expect(parseComposePlan({ steps: [{ action: 'teleport' }], questions: [] })).toBeNull()
-    expect(parseComposePlan({ steps: [{ action: 'fly_to', place_kind: 'nearest', category: 'aquarium' }], questions: [] })).toBeNull()
-    expect(parseComposePlan({ steps: [{ action: 'move', direction: 'up', distance: 5 }], questions: [] })).toBeNull()
-    expect(parseComposePlan({ steps: [{ action: 'move', direction: 'north', distance: '5' }], questions: [] })).toBeNull()
+    expect(parseComposePlan({ routes: [], questions: 'x' })).toBeNull()
+    expect(parseComposePlan({ steps: [], questions: [] })).toBeNull() // the old one-drone shape
+    expect(parseComposePlan(one([{ action: 'teleport' }]))).toBeNull()
+    expect(parseComposePlan(one([{ action: 'fly_to', place_kind: 'nearest', category: 'aquarium' }]))).toBeNull()
+    expect(parseComposePlan(one([{ action: 'move', direction: 'up', distance: 5 }]))).toBeNull()
+    expect(parseComposePlan(one([{ action: 'move', direction: 'north', distance: '5' }]))).toBeNull()
+    expect(parseComposePlan({ routes: [{ droneId: 'one', steps: [] }], questions: [] })).toBeNull()
+    expect(parseComposePlan({ routes: [{ droneId: 2, steps: [] }, { droneId: 2, steps: [] }], questions: [] })).toBeNull()
   })
 })
 

@@ -1,8 +1,10 @@
 """
-Routes described in words: asks Claude to turn the pilot's text into a step list.
+Routes described in words: asks Claude to turn the pilot's text into a step list per drone.
 
 The app sends "composeRoute" with the text and a little context (in the air or not, the
-height, the ceiling); the bridge asks Claude here and returns the step list. Claude never
+height, the ceiling, the drone it's planning for and the drones there are); the bridge
+asks Claude here and returns one step list per drone the text names ("drone 1 to the CN
+Tower, drone 2 circles City Hall"), or just one for the drone being planned for. Claude never
 sees the map and never gives coordinates: it names places as the pilot did ("Eaton
 Centre"), or a kind of place for "the nearest hospital", and the app looks them up and
 works out the geometry (frontend/src/drone/routeCompose.ts, which mirrors this schema).
@@ -56,20 +58,30 @@ STEP_FIELDS = {
     "seconds": _nullable({"type": "number"}),
 }
 
+STEPS_SCHEMA = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": list(STEP_FIELDS),
+        "properties": STEP_FIELDS,
+    },
+}
+
 PLAN_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["summary", "questions", "steps"],
+    "required": ["summary", "questions", "routes"],
     "properties": {
         "summary": {"type": "string"},
         "questions": {"type": "array", "items": {"type": "string"}},
-        "steps": {
+        "routes": {
             "type": "array",
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": list(STEP_FIELDS),
-                "properties": STEP_FIELDS,
+                "required": ["drone_id", "steps"],
+                "properties": {"drone_id": _nullable({"type": "integer"}), "steps": STEPS_SCHEMA},
             },
         },
     },
@@ -86,12 +98,18 @@ Actions:
 - land: land where the drone is (only at the end).
 - return_home: fly back home (only at the end).
 
+Drones: there may be several (the context lists them, with "planningFor", the one the pilot is planning for). routes has one entry per drone, each with its own steps:
+- If the request doesn't name drones, give one route with drone_id null: it's for the drone being planned for.
+- If it names drones ("drone 2 to Union", "the other two", "all three", "drone 1 circles City Hall and drone 3 hovers"), give one route per drone named, drone_id its number. "All"/"every drone" means each drone in the context; "the others" means all but planningFor. Steps given once for several drones ("drones 1 and 2 go to Union") go in each one's route.
+- Only drones in the context. A drone mentioned that isn't there, or a request that's unclear about which drone does what: ask in questions.
+- Never two routes for the same drone.
+
 Rules:
 - Never invent coordinates or distances the pilot didn't give. Use only the actions above.
 - "Circle around it" after going to a place: circle with that same place (same place_kind, place and category).
 - Every field an action doesn't use is null.
-- If the request is unclear (a place that could be several things, a missing distance, something the actions can't do), leave steps empty and ask in questions, briefly. Don't guess.
-- If the request isn't about flying the drone, leave steps empty and say so in questions.
+- If the request is unclear (a place that could be several things, a missing distance, something the actions can't do), leave routes empty and ask in questions, briefly. Don't guess.
+- If the request isn't about flying the drone, leave routes empty and say so in questions.
 - summary restates the plan in one plain sentence, in the pilot's terms."""
 
 
@@ -108,8 +126,26 @@ def make_client():
     return AsyncAnthropic(timeout=REQUEST_TIMEOUT_S, max_retries=1)
 
 
+CONTEXT_KEYS = ("inAir", "relAltM", "plannerAltM", "ceilingM")
+DRONE_KEYS = ("id", "name", "inAir", "relAltM")
+
+
+def context_drones(context: dict) -> list[dict]:
+    """The drones the app says there are ({id, name, inAir, relAltM}), checked."""
+    out = []
+    for d in context.get("drones") or []:
+        if isinstance(d, dict) and isinstance(d.get("id"), int) and not isinstance(d.get("id"), bool):
+            out.append({k: d.get(k) for k in DRONE_KEYS})
+    return out
+
+
 def user_message(text: str, context: dict) -> str:
-    ctx = {k: context.get(k) for k in ("inAir", "relAltM", "plannerAltM", "ceilingM") if k in context}
+    ctx = {k: context.get(k) for k in CONTEXT_KEYS if k in context}
+    if isinstance(context.get("droneId"), int):
+        ctx["planningFor"] = context["droneId"]
+    drones = context_drones(context)
+    if drones:
+        ctx["drones"] = drones
     return f"Drone context: {json.dumps(ctx)}\n\nRequest: {text}"
 
 
@@ -122,19 +158,40 @@ def check_text(text) -> str:
     return text
 
 
-def parse_plan(data) -> dict:
-    """The plan from Claude's JSON, checked against the schema (structured outputs guarantee it; this is a backstop)."""
-    if not isinstance(data, dict) or not isinstance(data.get("steps"), list) or not isinstance(data.get("questions"), list):
+def parse_plan(data, context: dict | None = None) -> dict:
+    """
+    The plan from Claude's JSON, checked against the schema (structured outputs guarantee
+    it; this is a backstop): {summary, questions, routes: [{droneId, steps}]}, a null
+    drone_id being the drone planned for ("droneId" in the context). Drones that aren't
+    in the context, or two routes for one drone, are refused.
+    """
+    context = context or {}
+    if not isinstance(data, dict) or not isinstance(data.get("routes"), list) or not isinstance(data.get("questions"), list):
         raise ComposeError("Claude's answer wasn't a route")
-    steps = []
-    for s in data["steps"]:
-        if not isinstance(s, dict) or s.get("action") not in ACTIONS:
-            raise ComposeError("Claude's answer had a step the app doesn't know")
-        steps.append({k: s.get(k) for k in STEP_FIELDS})
+    planning_for = context.get("droneId") if isinstance(context.get("droneId"), int) else None
+    known = {d["id"]: d for d in context_drones(context)}
+    routes, seen = [], set()
+    for r in data["routes"]:
+        if not isinstance(r, dict) or not isinstance(r.get("steps"), list):
+            raise ComposeError("Claude's answer wasn't a route")
+        drone_id = r.get("drone_id")
+        if drone_id is None:
+            drone_id = planning_for
+        elif not isinstance(drone_id, int) or isinstance(drone_id, bool) or (known and drone_id not in known):
+            raise ComposeError(f"There's no drone {drone_id}")
+        if drone_id in seen:
+            raise ComposeError("Claude's answer had two routes for one drone")
+        seen.add(drone_id)
+        steps = []
+        for s in r["steps"]:
+            if not isinstance(s, dict) or s.get("action") not in ACTIONS:
+                raise ComposeError("Claude's answer had a step the app doesn't know")
+            steps.append({k: s.get(k) for k in STEP_FIELDS})
+        routes.append({"droneId": drone_id, "steps": steps})
     return {
         "summary": str(data.get("summary") or ""),
         "questions": [str(q) for q in data["questions"]],
-        "steps": steps,
+        "routes": routes,
     }
 
 
@@ -177,6 +234,8 @@ async def compose_route(client, text, context: dict | None) -> dict:
     except json.JSONDecodeError as e:
         raise ComposeError("Claude's answer wasn't a route") from e
     usage = response.usage
-    log.info("Composed route: %d steps, %d questions (%s in / %s out tokens)",
-             len(data.get("steps", [])), len(data.get("questions", [])), usage.input_tokens, usage.output_tokens)
-    return parse_plan(data)
+    plan = parse_plan(data, context)
+    log.info("Composed: %s, %d questions (%s in / %s out tokens)",
+             ", ".join(f"drone {r['droneId']}: {len(r['steps'])} steps" for r in plan["routes"]) or "no routes",
+             len(plan["questions"]), usage.input_tokens, usage.output_tokens)
+    return plan

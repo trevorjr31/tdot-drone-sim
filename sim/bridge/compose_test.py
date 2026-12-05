@@ -11,16 +11,27 @@ from types import SimpleNamespace
 
 import compose
 
+def step(**kw):
+    return {**{k: None for k in compose.STEP_FIELDS}, **kw}
+
+
+EATON_STEPS = [
+    step(action="fly_to", place_kind="name", place="Eaton Centre"),
+    step(action="circle", place_kind="name", place="Eaton Centre", laps=1),
+    step(action="move", direction="north", distance=2, unit="blocks"),
+    step(action="land"),
+]
+# Claude's answer (drone_id null: the drone being planned for) and what the bridge returns.
 EATON = {
     "summary": "Fly to the Eaton Centre, circle it, go two blocks north, then land.",
     "questions": [],
-    "steps": [
-        {**{k: None for k in compose.STEP_FIELDS}, "action": "fly_to", "place_kind": "name", "place": "Eaton Centre"},
-        {**{k: None for k in compose.STEP_FIELDS}, "action": "circle", "place_kind": "name", "place": "Eaton Centre", "laps": 1},
-        {**{k: None for k in compose.STEP_FIELDS}, "action": "move", "direction": "north", "distance": 2, "unit": "blocks"},
-        {**{k: None for k in compose.STEP_FIELDS}, "action": "land"},
-    ],
+    "routes": [{"drone_id": None, "steps": EATON_STEPS}],
 }
+DRONES = [
+    {"id": 1, "name": "Drone 1", "inAir": False, "relAltM": 0},
+    {"id": 2, "name": "Drone 2", "inAir": True, "relAltM": 30},
+    {"id": 3, "name": "Drone 3", "inAir": False, "relAltM": 0},
+]
 
 
 class FakeClient:
@@ -49,9 +60,9 @@ def run(coro):
 class ComposeTest(unittest.TestCase):
     def test_returns_the_plan_and_sends_the_right_request(self):
         client = FakeClient(json.dumps(EATON))
-        context = {"inAir": False, "relAltM": 0, "plannerAltM": 30, "ceilingM": 120, "secret": "not sent"}
+        context = {"inAir": False, "relAltM": 0, "plannerAltM": 30, "ceilingM": 120, "secret": "not sent", "droneId": 2, "drones": DRONES}
         plan = run(compose.compose_route(client, "  go to the eaton centre, circle around it, go two blocks north and then land ", context))
-        self.assertEqual(plan, EATON)
+        self.assertEqual(plan, {"summary": EATON["summary"], "questions": [], "routes": [{"droneId": 2, "steps": EATON_STEPS}]})
         r = client.request
         self.assertEqual(r["model"], "claude-opus-5-5")
         self.assertEqual(r["fallbacks"], "default")
@@ -62,7 +73,30 @@ class ComposeTest(unittest.TestCase):
         msg = r["messages"][0]["content"]
         self.assertIn("Request: go to the eaton centre, circle around it, go two blocks north and then land", msg)
         self.assertIn('"ceilingM": 120', msg)
+        self.assertIn('"planningFor": 2', msg)
+        self.assertIn('"name": "Drone 3"', msg)
         self.assertNotIn("secret", msg)
+
+    def test_a_route_per_drone_named(self):
+        answer = {
+            "summary": "Drone 1 to the CN Tower; drone 3 hovers for 30 s.",
+            "questions": [],
+            "routes": [
+                {"drone_id": 1, "steps": [step(action="fly_to", place_kind="name", place="CN Tower")]},
+                {"drone_id": 3, "steps": [step(action="hover", seconds=30)]},
+            ],
+        }
+        plan = run(compose.compose_route(FakeClient(json.dumps(answer)), "drone 1 to the cn tower, drone 3 hover 30 s", {"droneId": 1, "drones": DRONES}))
+        self.assertEqual([(r["droneId"], len(r["steps"])) for r in plan["routes"]], [(1, 1), (3, 1)])
+
+    def test_unknown_or_repeated_drones_are_refused(self):
+        ctx = {"droneId": 1, "drones": DRONES}
+        unknown = {**EATON, "routes": [{"drone_id": 7, "steps": EATON_STEPS}]}
+        with self.assertRaisesRegex(compose.ComposeError, "no drone 7"):
+            run(compose.compose_route(FakeClient(json.dumps(unknown)), "drone 7 go", ctx))
+        twice = {**EATON, "routes": [{"drone_id": None, "steps": EATON_STEPS}, {"drone_id": 1, "steps": EATON_STEPS}]}
+        with self.assertRaisesRegex(compose.ComposeError, "two routes"):
+            run(compose.compose_route(FakeClient(json.dumps(twice)), "go", ctx))
 
     def test_no_key(self):
         with self.assertRaisesRegex(compose.ComposeError, "API key"):
@@ -81,19 +115,22 @@ class ComposeTest(unittest.TestCase):
             run(compose.compose_route(FakeClient(None, "refusal"), "go north 100 m", {}))
 
     def test_bad_answers(self):
-        for text in ("not json", json.dumps({"steps": "x", "questions": []}), json.dumps({**EATON, "steps": [{"action": "teleport"}]})):
+        bad_step = {**EATON, "routes": [{"drone_id": None, "steps": [{"action": "teleport"}]}]}
+        for text in ("not json", json.dumps({"routes": "x", "questions": []}), json.dumps(bad_step)):
             with self.assertRaises(compose.ComposeError):
                 run(compose.compose_route(FakeClient(text), "go north 100 m", {}))
 
     def test_questions_come_back(self):
-        answer = {"summary": "", "questions": ["Which Union: the station or the building?"], "steps": []}
+        answer = {"summary": "", "questions": ["Which Union: the station or the building?"], "routes": []}
         plan = run(compose.compose_route(FakeClient(json.dumps(answer)), "go to union", {}))
         self.assertEqual(plan["questions"], ["Which Union: the station or the building?"])
 
     def test_schema_requires_every_field(self):
-        step = compose.PLAN_SCHEMA["properties"]["steps"]["items"]
-        self.assertEqual(sorted(step["required"]), sorted(compose.STEP_FIELDS))
-        self.assertFalse(step["additionalProperties"])
+        route = compose.PLAN_SCHEMA["properties"]["routes"]["items"]
+        self.assertEqual(sorted(route["required"]), ["drone_id", "steps"])
+        one = route["properties"]["steps"]["items"]
+        self.assertEqual(sorted(one["required"]), sorted(compose.STEP_FIELDS))
+        self.assertFalse(one["additionalProperties"])
 
 
 if __name__ == "__main__":

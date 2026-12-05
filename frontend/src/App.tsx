@@ -8,9 +8,11 @@ import { SimSettings } from './components/SimSettings'
 import { LayerList } from './components/LayerList'
 import { SettingsMenu, SettingsSection } from './components/SettingsMenu'
 import { DronePicker } from './components/DronePicker'
+import { FleetPlan } from './components/FleetPlan'
 import type { DroneView } from './drone/droneView'
 import { useDrone } from './drone/useDrone'
 import { useFleet } from './drone/useFleet'
+import { useFleetPlan, useFleetSlots } from './drone/useFleetPlan'
 import { SearchBox } from './components/SearchBox'
 import type { MapApi } from './places/types'
 import { LAYERS, loadVisibility, saveVisibility, type LayerId, type LayerStatus, type LayerVisibility } from './layers/layerState'
@@ -36,12 +38,15 @@ function App() {
   // flight state while another is viewed). The panel, HUD and keyboard follow the viewed one.
   const fleet = useFleet()
   const [droneViews, setDroneViews] = useState<DroneView[]>([])
-  const map = { pickLocation: mapApi?.pickLocation, searchPlace: mapApi?.searchGoogle }
+  // A route described in words for several drones: each drone's part in its own planner.
+  const fleetPlan = useFleetPlan()
+  const map = { pickLocation: mapApi?.pickLocation, searchPlace: mapApi?.searchGoogle, onFleetPlan: fleetPlan.onFleetPlan }
   const { links, selectedId } = fleet
   const d1 = useDrone({ link: links[0], active: selectedId === 1, droneView: droneViews[0] ?? null, ...map })
   const d2 = useDrone({ link: links[1], active: selectedId === 2, droneView: droneViews[1] ?? null, ...map })
   const d3 = useDrone({ link: links[2], active: selectedId === 3, droneView: droneViews[2] ?? null, ...map })
   const slots = [d1, d2, d3]
+  useFleetSlots(fleetPlan, slots)
   const drone = slots[selectedId - 1] ?? d1
 
   // The search box lives in the drone card's Plan a route step: a chosen place is marked
@@ -113,6 +118,29 @@ function App() {
             })}
             selectedId={selectedId}
             onSelect={fleet.select}
+          />
+        )}
+        {fleetPlan.plan && (
+          <FleetPlan
+            plan={fleetPlan.plan}
+            items={fleetPlan.plan.droneIds.map((id) => {
+              const slot = slots[id - 1]
+              const p = slot.panel.px4
+              return {
+                id,
+                name: p.name,
+                compose: p.compose,
+                stops: p.routeStops.length,
+                estimate: p.routeEstimate,
+                controller: slot.controller,
+                mine: slot.mine,
+                result: fleetPlan.plan?.results[id],
+              }
+            })}
+            onSelect={fleet.select}
+            onStartAll={() => void fleetPlan.startAll()}
+            onCancel={fleetPlan.cancel}
+            onClose={fleetPlan.close}
           />
         )}
         <DronePanel {...drone.panel} routeSearch={<SearchBox api={searchApi} />} />

@@ -1392,3 +1392,73 @@ body,
 .drone-panel__release:hover:not(:disabled) {
   color: var(--panel-text);
 }
+
+/* A route described in words for several drones (FleetPlan). */
+.fleet-plan__body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 12px;
+}
+
+.fleet-plan__summary {
+  font-size: 12px;
+  opacity: 0.85;
+}
+
+.fleet-plan__list,
+.fleet-plan__problems {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fleet-plan__drone {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.fleet-plan__drone:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.fleet-plan__name {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.fleet-plan__state {
+  font-size: 12px;
+  opacity: 0.85;
+}
+
+.fleet-plan__state.is-good {
+  color: #8fe3a4;
+  opacity: 1;
+}
+
+.fleet-plan__state.is-bad {
+  color: #ffb3b9;
+  opacity: 1;
+}
+
+.fleet-plan__problems {
+  padding: 2px 8px 0 16px;
+  font-size: 11px;
+  color: #ffb3b9;
+  list-style: disc;
+}
