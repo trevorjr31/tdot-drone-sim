@@ -424,11 +424,15 @@ export class DroneView {
   // --- scene objects ---------------------------------------------------------
 
   /**
-   * A small X-frame quadcopter, in the drone's local frame (x forward, y left, z up;
-   * metres before VISUAL_SCALE): a rounded shell on a dark body, battery underneath, a
-   * camera at the front, carbon arms, motors and two-blade propellers, and landing skids.
-   * Front propellers and motor caps are red, back ones light, so the heading reads from
-   * any angle. The propellers spin while armed, with a faint disc as motion blur.
+   * The drone, styled on a DJI Matrice 200-series (M210 V2) industrial quadcopter, in its
+   * local frame (x forward, y left, z up; metres before VISUAL_SCALE, origin at the feet so
+   * it stands on the ground when landed): a compact matte-black body with a GPS puck on top
+   * and two batteries underneath, tube arms with folding joints out to tall motor pods,
+   * long two-blade propellers, tall splayed landing legs on skids with round feet, and two
+   * cameras hanging under the front on a gimbal plate (a round zoom camera and a boxy
+   * thermal one). The LEDs under the motors are red at the front and green at the back,
+   * as on the real one, so the heading reads from any angle. The propellers spin while
+   * armed, with a faint disc as motion blur.
    */
   private buildModel() {
     const s = VISUAL_SCALE
@@ -439,54 +443,106 @@ export class DroneView {
     const disc = (radius: number, length: number, material: Color | ColorMaterialProperty) => ({
       cylinder: { length: length * s, topRadius: radius * s, bottomRadius: radius * s, material },
     })
+    const ball = (radius: number, material: Color) => ({
+      ellipsoid: { radii: new Cartesian3(radius * s, radius * s, radius * s), material },
+    })
     const yaw = (deg: number) => Quaternion.fromAxisAngle(Cartesian3.UNIT_Z, CesiumMath.toRadians(deg))
     const pitch = (deg: number) => Quaternion.fromAxisAngle(Cartesian3.UNIT_Y, CesiumMath.toRadians(deg))
-    const at = (x: number, y: number, z: number) => new Cartesian3(x, y, z)
     const I = Quaternion.IDENTITY
-
-    // Body: dark core, rounded shell on top, battery underneath.
-    this.addPart('drone-body', at(0, 0, 0), I, box(0.2, 0.11, 0.045, css('#24272c')))
-    this.addPart('drone-shell', at(0.005, 0, 0.022), I, {
-      ellipsoid: { radii: new Cartesian3(0.115 * s, 0.065 * s, 0.03 * s), material: css('#4a505a') },
-    })
-    this.addPart('drone-stripe', at(0.02, 0, 0.051), I, box(0.1, 0.012, 0.006, css('#ff9f1c')))
-    this.addPart('drone-battery', at(-0.01, 0, -0.033), I, box(0.13, 0.07, 0.022, css('#3a6ea5')))
-
-    // Camera on a small mount at the front, lens facing forward.
-    this.addPart('drone-camera', at(0.115, 0, -0.02), I, box(0.03, 0.04, 0.03, css('#15171a')))
-    this.addPart('drone-lens', at(0.132, 0, -0.02), pitch(90), disc(0.011, 0.006, css('#5ec8ff')))
-
-    // Arms out to the four motors (X frame).
-    const r = 0.163
-    for (const [id, deg] of [['drone-arm-a', 45], ['drone-arm-b', -45]] as const) {
-      this.addPart(id, at(0, 0, 0.008), yaw(deg), box(0.46, 0.022, 0.016, css('#1b1d20')))
+    // Body centre height above the feet.
+    const H = 0.15
+    const at = (x: number, y: number, z: number) => new Cartesian3(x, y, z + H)
+    /** A round tube from `a` to `b` (cylinders run along z: turn z onto the tube). */
+    const rod = (id: string, a: [number, number, number], b: [number, number, number], radius: number, colour: Color) => {
+      const from = at(...a)
+      const d = Cartesian3.subtract(at(...b), from, new Cartesian3())
+      const length = Cartesian3.magnitude(d)
+      Cartesian3.normalize(d, d)
+      const axis = Cartesian3.cross(Cartesian3.UNIT_Z, d, new Cartesian3())
+      const turn =
+        Cartesian3.magnitude(axis) < 1e-9
+          ? I
+          : Quaternion.fromAxisAngle(Cartesian3.normalize(axis, axis), Math.acos(Math.max(-1, Math.min(1, d.z))))
+      const mid = Cartesian3.add(from, Cartesian3.multiplyByScalar(d, length / 2, new Cartesian3()), new Cartesian3())
+      this.addPart(id, mid, turn, disc(radius, length, colour))
     }
 
-    // Motors, caps and propellers. Diagonal pairs turn the same way (front-left and
+    const black = css('#1b1c1f')
+    const body = css('#2a2d32')
+    const cover = css('#383c42')
+    const metal = css('#4b5058')
+    const glass = css('#1e3a4a')
+
+    // Body: core, top cover with vents and the GPS puck, a dark sensor strip at the front.
+    this.addPart('drone-body', at(0, 0, 0), I, box(0.17, 0.12, 0.05, body))
+    this.addPart('drone-cover', at(-0.005, 0, 0.031), I, box(0.15, 0.1, 0.012, cover))
+    for (const [k, y] of [-0.03, -0.015, 0, 0.015, 0.03].entries()) {
+      this.addPart(`drone-vent-${k}`, at(0.03, y, 0.038), I, box(0.05, 0.006, 0.003, black))
+    }
+    this.addPart('drone-gps', at(-0.04, 0, 0.042), I, disc(0.026, 0.012, metal))
+    this.addPart('drone-front', at(0.086, 0, 0.004), I, box(0.004, 0.09, 0.024, black))
+    for (const y of [0.025, -0.025]) this.addPart(`drone-sensor-${y}`, at(0.089, y, 0.004), pitch(90), disc(0.007, 0.004, glass))
+
+    // Two batteries side by side underneath.
+    for (const y of [0.019, -0.019]) {
+      this.addPart(`drone-battery-${y}`, at(-0.015, y, -0.042), I, box(0.12, 0.034, 0.034, black))
+    }
+
+    // Gimbal plate under the front, with the two cameras hanging from it: a round zoom
+    // camera (big lens) on the right, a boxy thermal camera (two lenses) on the left.
+    this.addPart('drone-gimbal-plate', at(0.06, 0, -0.05), I, box(0.05, 0.16, 0.006, metal))
+    for (const [name, y] of [['zoom', -0.045], ['thermal', 0.045]] as const) {
+      this.addPart(`drone-gimbal-${name}`, at(0.065, y, -0.068), I, box(0.012, 0.012, 0.03, black))
+    }
+    this.addPart('drone-cam-zoom', at(0.07, -0.045, -0.098), pitch(90), disc(0.026, 0.05, body))
+    this.addPart('drone-lens-zoom', at(0.096, -0.045, -0.098), pitch(90), disc(0.019, 0.004, glass))
+    this.addPart('drone-cam-thermal', at(0.07, 0.045, -0.098), I, box(0.045, 0.06, 0.04, body))
+    for (const y of [0.031, 0.059]) {
+      this.addPart(`drone-lens-thermal-${y}`, at(0.094, y, -0.098), pitch(90), disc(0.009, 0.004, glass))
+    }
+
+    // Arms (X frame): tubes from the body, a folding joint near it, out to the motor pods.
+    const r = 0.163
+    const motors = [
+      ['fl', r, r, '#ff3b30', -1, 0],
+      ['fr', r, -r, '#ff3b30', 1, 45],
+      ['bl', -r, r, '#34c759', 1, 90],
+      ['br', -r, -r, '#34c759', -1, 135],
+    ] as const
+    for (const [name, x, y] of motors) {
+      const ux = Math.sign(x)
+      const uy = Math.sign(y)
+      rod(`drone-arm-${name}`, [ux * 0.06, uy * 0.045, 0.008], [x, y, 0.02], 0.011, black)
+      this.addPart(`drone-joint-${name}`, at(ux * 0.075, uy * 0.06, 0.01), yaw(Math.atan2(y, x) * (180 / Math.PI)), box(0.034, 0.03, 0.03, body))
+    }
+
+    // Motor pods: a tall housing through the arm's end, the motor bell on top, and below
+    // the arm a tail with the LED. Diagonal pairs turn the same way (front-left and
     // back-right clockwise, the others anticlockwise), as on a real quad.
-    const blur = (colour: string) =>
-      new ColorMaterialProperty(new CallbackProperty(() => css(colour, 0.22 * this.rotorSpeed), false))
-    for (const [name, x, y, colour, direction, phase] of [
-      ['fl', r, r, '#e63946', -1, 0],
-      ['fr', r, -r, '#e63946', 1, 45],
-      ['bl', -r, r, '#d9dde3', 1, 90],
-      ['br', -r, -r, '#d9dde3', -1, 135],
-    ] as const) {
-      this.addPart(`drone-motor-${name}`, at(x, y, 0.022), I, disc(0.02, 0.03, css('#9aa0a6')))
-      this.addPart(`drone-cap-${name}`, at(x, y, 0.04), I, disc(0.011, 0.008, css(colour)))
-      this.addPart(`drone-prop-${name}`, at(x, y, 0.046), I, box(0.19, 0.02, 0.004, css(colour, 0.95)), {
+    const blur = new ColorMaterialProperty(new CallbackProperty(() => css('#3c3f45', 0.25 * this.rotorSpeed), false))
+    for (const [name, x, y, led, direction, phase] of motors) {
+      this.addPart(`drone-pod-${name}`, at(x, y, 0.025), I, disc(0.021, 0.045, body))
+      this.addPart(`drone-bell-${name}`, at(x, y, 0.054), I, disc(0.024, 0.014, metal))
+      this.addPart(`drone-tail-${name}`, at(x, y, -0.02), I, disc(0.014, 0.045, black))
+      this.addPart(`drone-led-${name}`, at(x, y, -0.044), I, disc(0.012, 0.006, css(led)))
+      this.addPart(`drone-hub-${name}`, at(x, y, 0.064), I, disc(0.01, 0.008, black))
+      this.addPart(`drone-prop-${name}`, at(x, y, 0.066), I, box(0.23, 0.022, 0.004, css('#111214', 0.95)), {
         direction,
         phase: CesiumMath.toRadians(phase),
       })
-      this.addPart(`drone-blur-${name}`, at(x, y, 0.046), I, disc(0.095, 0.002, blur(colour)))
+      this.addPart(`drone-blur-${name}`, at(x, y, 0.066), I, disc(0.115, 0.002, blur))
     }
 
-    // Landing skids: two legs each side down to a rail.
+    // Landing gear: on each side a front and a back leg from the body, splayed outwards,
+    // down to a skid with round feet.
     for (const side of [1, -1] as const) {
-      for (const x of [0.05, -0.05]) {
-        this.addPart(`drone-leg-${side}-${x}`, at(x, side * 0.05, -0.05), I, box(0.008, 0.008, 0.04, css('#1b1d20')))
+      const yTop = side * 0.05
+      const yFoot = side * 0.11
+      for (const x of [0.045, -0.045]) {
+        rod(`drone-leg-${side}-${x}`, [x, yTop, -0.02], [x * 1.6, yFoot, -H + 0.008], 0.007, black)
       }
-      this.addPart(`drone-skid-${side}`, at(0, side * 0.05, -0.071), I, box(0.17, 0.01, 0.008, css('#1b1d20')))
+      rod(`drone-skid-${side}`, [0.1, yFoot, -H + 0.008], [-0.1, yFoot, -H + 0.008], 0.007, black)
+      for (const x of [0.1, -0.1]) this.addPart(`drone-foot-${side}-${x}`, at(x, yFoot, -H + 0.008), I, ball(0.011, black))
     }
   }
 
