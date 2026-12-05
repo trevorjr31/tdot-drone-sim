@@ -1,7 +1,8 @@
 """
 The bridge's saved data, in one SQLite file (DB_FILE: /config/tdot.db, which docker-compose.yml
-mounts from data/ in the project): user accounts and login sessions for now; route
-history, templates and schedules later.
+mounts from data/ in the project): user accounts and login sessions, the route history
+(every run: who, which drone, when, the plan, how it went, distance and battery) and
+templates (named plans to fly again); schedules later. Plans are JSON (see plans.py).
 
 No database server: SQLite is a file and Python's standard library. Only the bridge process
 writes to it, plus the users.py command (run inside the bridge container) for accounts.
@@ -17,6 +18,7 @@ version n to n + 1, so a newer bridge upgrades an older file in place.
 import base64
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -52,7 +54,38 @@ MIGRATIONS = [
     );
     CREATE INDEX sessions_user ON sessions(user_id);
     """,
+    # Route history and templates. A run keeps the pilot's and drone's names as they were
+    # (removing a user later doesn't rewrite the history).
+    """
+    CREATE TABLE runs (
+      id INTEGER PRIMARY KEY,
+      drone_id INTEGER NOT NULL,
+      drone_name TEXT NOT NULL,
+      user TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('route', 'return')),
+      plan TEXT NOT NULL,
+      started_at REAL NOT NULL,
+      ended_at REAL,
+      result TEXT CHECK (result IN ('done', 'stopped', 'interrupted')),
+      note TEXT,
+      distance_m REAL NOT NULL DEFAULT 0,
+      battery_start REAL,
+      battery_end REAL
+    );
+    CREATE INDEX runs_started ON runs(started_at);
+    CREATE TABLE templates (
+      id INTEGER PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      plan TEXT NOT NULL,
+      created_by TEXT NOT NULL,
+      created_at REAL NOT NULL,
+      updated_at REAL NOT NULL
+    );
+    """,
 ]
+MAX_TEMPLATE_NAME_CHARS = 60
+MAX_TEMPLATES = 500
+HISTORY_LIMIT = 200
 
 
 class StoreError(ValueError):
@@ -216,3 +249,99 @@ class Store:
     def end_session(self, token: str) -> None:
         if isinstance(token, str):
             self.db.execute("DELETE FROM sessions WHERE token_hash = ?", (_token_hash(token),))
+
+    # --- route history -----------------------------------------------------------
+
+    def start_run(self, drone_id: int, drone_name: str, user: str, plan: dict, battery: float | None) -> int:
+        """A route (or flight home) started: its row, open until finish_run."""
+        cur = self.db.execute(
+            """INSERT INTO runs (drone_id, drone_name, user, kind, plan, started_at, battery_start)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (drone_id, drone_name, user, plan.get("kind", "route"), json.dumps(plan), time.time(), battery),
+        )
+        return cur.lastrowid
+
+    def finish_run(self, run_id: int, result: str, distance_m: float, battery: float | None, note: str | None = None) -> None:
+        self.db.execute(
+            """UPDATE runs SET ended_at = ?, result = ?, note = ?, distance_m = ?, battery_end = ?
+               WHERE id = ? AND ended_at IS NULL""",
+            (time.time(), result, note, round(distance_m, 1), battery, run_id),
+        )
+
+    def interrupt_open_runs(self) -> int:
+        """Runs left open by a bridge that stopped mid-route (on start-up): marked interrupted."""
+        return self.db.execute(
+            "UPDATE runs SET ended_at = started_at, result = 'interrupted', note = 'the bridge restarted' WHERE ended_at IS NULL"
+        ).rowcount
+
+    def runs(self, limit: int = 50, drone_id: int | None = None) -> list[dict]:
+        """The latest runs, newest first."""
+        limit = max(1, min(HISTORY_LIMIT, int(limit)))
+        where, args = ("WHERE drone_id = ?", (drone_id,)) if drone_id is not None else ("", ())
+        rows = self.db.execute(f"SELECT * FROM runs {where} ORDER BY started_at DESC, id DESC LIMIT ?", (*args, limit))
+        return [
+            {
+                "id": r["id"],
+                "droneId": r["drone_id"],
+                "droneName": r["drone_name"],
+                "user": r["user"],
+                "kind": r["kind"],
+                "plan": json.loads(r["plan"]),
+                "startedAt": int(r["started_at"] * 1000),
+                "endedAt": int(r["ended_at"] * 1000) if r["ended_at"] is not None else None,
+                "result": r["result"],
+                "note": r["note"],
+                "distanceM": r["distance_m"],
+                "batteryStart": r["battery_start"],
+                "batteryEnd": r["battery_end"],
+            }
+            for r in rows
+        ]
+
+    # --- templates (named plans) -------------------------------------------------
+
+    @staticmethod
+    def check_template_name(name) -> str:
+        if not isinstance(name, str) or not name.strip():
+            raise StoreError("Give the route a name")
+        name = " ".join(name.split())
+        if len(name) > MAX_TEMPLATE_NAME_CHARS:
+            raise StoreError(f"Keep the name under {MAX_TEMPLATE_NAME_CHARS} characters")
+        return name
+
+    def save_template(self, name: str, plan: dict, user: str, replace: bool = False) -> dict:
+        """Saves a named plan; a name already used is refused unless `replace`."""
+        name = self.check_template_name(name)
+        now = time.time()
+        row = self.db.execute("SELECT id FROM templates WHERE name = ?", (name,)).fetchone()
+        if row and not replace:
+            raise StoreError(f"There's already a route called {name!r}")
+        if row:
+            self.db.execute("UPDATE templates SET name = ?, plan = ?, updated_at = ? WHERE id = ?", (name, json.dumps(plan), now, row["id"]))
+            template_id = row["id"]
+        else:
+            if self.db.execute("SELECT COUNT(*) FROM templates").fetchone()[0] >= MAX_TEMPLATES:
+                raise StoreError(f"There are already {MAX_TEMPLATES} saved routes: delete some first")
+            template_id = self.db.execute(
+                "INSERT INTO templates (name, plan, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (name, json.dumps(plan), user, now, now),
+            ).lastrowid
+        return next(t for t in self.templates() if t["id"] == template_id)
+
+    def delete_template(self, template_id) -> None:
+        if not isinstance(template_id, int) or not self.db.execute("DELETE FROM templates WHERE id = ?", (template_id,)).rowcount:
+            raise StoreError("No such saved route")
+
+    def templates(self) -> list[dict]:
+        rows = self.db.execute("SELECT * FROM templates ORDER BY name COLLATE NOCASE")
+        return [
+            {
+                "id": r["id"],
+                "name": r["name"],
+                "plan": json.loads(r["plan"]),
+                "createdBy": r["created_by"],
+                "createdAt": int(r["created_at"] * 1000),
+                "updatedAt": int(r["updated_at"] * 1000),
+            }
+            for r in rows
+        ]

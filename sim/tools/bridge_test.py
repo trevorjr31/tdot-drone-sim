@@ -3,7 +3,8 @@ End-to-end test of PX4 + bridge, over the same WebSocket protocol the browser us
 log in (nothing before logging in, a wrong password, a viewer can't fly, logging back in
 with the session token), check every configured drone reports (each at its own home), take
 control of one (nothing before that), check the City of Toronto geofence is loaded, fly a planned route as a PX4 mission (take
-off, a stop, a hover, a pause, a circle point, land), take off, fly forward with keyboard-style
+off, a stop, a hover, a pause, a circle point, land; then find it in the history and save,
+replace and delete it as a saved route), take off, fly forward with keyboard-style
 velocity messages, let go (hover, then PX4 Hold), fly to a point, climb into the 120 m
 ceiling (PX4 must switch to Return), crash (motors cut: it must fall and disarm), and
 reset (PX4 restarts: back on the ground at home, geofence uploaded again).
@@ -156,7 +157,15 @@ async def check_login() -> str:
         ack = await recv_type(ws, "ack")
         if ack["ok"]:
             sys.exit("FAIL: a viewer took control of a drone")
-        print(f"Login: refused before login and with a wrong password; {VIEWER} can watch but not fly")
+        await ws.send(json.dumps({"type": "command", "id": "v3", "action": "history"}))
+        ack = await recv_type(ws, "ack")
+        if not ack["ok"] or not isinstance(ack.get("runs"), list):
+            sys.exit(f"FAIL: a viewer should see the history: {ack}")
+        await ws.send(json.dumps({"type": "command", "id": "v4", "action": "saveTemplate", "name": "x", "plan": {"stops": []}}))
+        ack = await recv_type(ws, "ack")
+        if ack["ok"] or "viewer" not in ack["error"]:
+            sys.exit(f"FAIL: a viewer saved a route: {ack}")
+        print(f"Login: refused before login and with a wrong password; {VIEWER} can watch and read the history, but not fly or save")
     async with connect(BRIDGE_URL) as ws:
         pilot = await login(ws, type="login", username=PILOT, password=PASSWORD)
         if not pilot["ok"] or not pilot.get("token"):
@@ -282,6 +291,28 @@ async def main():
         if landed > ARRIVAL_RADIUS_M:
             sys.exit("FAIL: the route didn't land where it should")
         await c.until(lambda: c.route is None, 10, "route cleared after landing")
+
+        # History: the route is recorded (who, which drone, the plan, done, how far, battery).
+        ack = await c.command("history", droneId=DRONE_ID, limit=5)
+        run = ack["runs"][0]
+        if run["user"] != PILOT or run["droneId"] != DRONE_ID or run["result"] != "done" or run["plan"]["ending"] != "land":
+            sys.exit(f"FAIL: the route's history entry: {run}")
+        if not 30 <= run["distanceM"] <= 120 or run["batteryEnd"] is None or run["batteryEnd"] > run["batteryStart"]:
+            sys.exit(f"FAIL: the route's distance or battery in the history: {run}")
+        print(f"History: {run['result']}, {run['distanceM']:.0f} m, battery {run['batteryStart']:.0%} → {run['batteryEnd']:.0%}")
+
+        # Saved routes: save its plan under a name (a taken name is refused unless replacing), list, delete.
+        name = f"e2e {uuid.uuid4().hex[:8]}"
+        saved = (await c.command("saveTemplate", name=name, plan=run["plan"]))["template"]
+        await c.command("saveTemplate", expect_refusal=True, name=name.upper(), plan=run["plan"])
+        await c.command("saveTemplate", name=name, plan=run["plan"], replace=True)
+        listed = [t for t in (await c.command("templates"))["templates"] if t["id"] == saved["id"]]
+        if not listed or listed[0]["createdBy"] != PILOT:
+            sys.exit(f"FAIL: the saved route isn't listed: {listed}")
+        await c.command("deleteTemplate", templateId=saved["id"])
+        if any(t["id"] == saved["id"] for t in (await c.command("templates"))["templates"]):
+            sys.exit("FAIL: the saved route wasn't deleted")
+        print("Saved routes: saved, name clash refused, replaced, listed, deleted")
         await asyncio.sleep(3)
 
         await c.command("takeoff", altitudeM=TAKEOFF_ALT_M)

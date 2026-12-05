@@ -21,10 +21,27 @@ from mavsdk_grpc.offboard import VelocityBodyYawspeed
 from mavsdk_grpc.shell import Device
 from websockets.asyncio.server import ServerConnection
 
+import plans
 import route
 import traffic
 
 log = logging.getLogger("bridge")
+
+
+# Why a route stopped (stop_route's reason, usually the command that took over), for the history.
+STOP_REASONS = {
+    "land": "landed by the pilot",
+    "rtl": "sent home by the pilot",
+    "hold": "the pilot took over",
+    "goto": "the pilot flew it elsewhere",
+    "takeoff": "the pilot took off again",
+    "keyboard": "keyboard flying took over",
+    "flyRoute": "another route replaced it",
+    "crash": "it hit a building",
+    "reset": "it was reset",
+    "arm": "the pilot armed it",
+    "disarm": "the pilot disarmed it",
+}
 
 
 class TrafficConflict(ValueError):
@@ -178,6 +195,11 @@ class Drone:
         self.route: dict | None = None
         self.route_started_at = 0.0
         self.route_starts_at = 0.0  # a waiting route's start (monotonic)
+        # The route's plan and pilot (for the history; kept while it waits to start).
+        self.route_plan: dict | None = None
+        self.route_user = ""
+        # The open history row while a route flies: {"id", "last": (lat, lon), "distance"}.
+        self.run: dict | None = None
         # The route's checked points (for other routes' conflict checks), and the last fly-to.
         self.route_points: list[dict] | None = None
         self.goto_target: tuple[float, float, float] | None = None
@@ -346,6 +368,7 @@ class Drone:
     async def setup_px4(self) -> None:
         """On connect: clear saved values, Return always climbs to its height (no cone), starting high; then the sim config."""
         self.return_alt = None
+        self.close_run("stopped", "PX4 restarted")
         self.route = None  # a fresh PX4 has no mission
         try:
             # Saved values would override the defaults the bridge sets; one save, before anything flies.
@@ -486,6 +509,8 @@ class Drone:
             self.last_telemetry = time.monotonic()
             self.s.update(lat=p.latitude_deg, lon=p.longitude_deg, altAmslM=p.absolute_altitude_m, relAltM=p.relative_altitude_m)
             self.have_position = not math.isnan(p.latitude_deg)
+            if self.run and self.have_position:
+                self.add_run_distance(p.latitude_deg, p.longitude_deg)
 
     async def watch_attitude(self) -> None:
         async for a in self.px4.telemetry.attitude_euler():
@@ -526,10 +551,12 @@ class Drone:
             if p.current >= p.total:
                 r["state"] = "done"
                 self.log.info("Route done")
+                self.close_run("done")
             self.hub.broadcast_status()
 
     async def forget_route(self) -> None:
         """Clears the route's mission, so PX4's Return goes straight home again (on the ground: PX4 still says Mission)."""
+        self.close_run("stopped", "landed")
         self.route = None
         self.route_points = None
         try:
@@ -551,6 +578,7 @@ class Drone:
         elif r and r["state"] in ROUTE_ACTIVE:
             r["state"] = "stopped"
             self.log.info("Route stopped (%s) at point %d of %d", why, r["current"] + 1, r["total"])
+            self.close_run("stopped", STOP_REASONS.get(why, why))
             self.hub.broadcast_status()
 
     def check_traffic(self, points: list[dict], wait_s: float) -> None:
@@ -564,20 +592,22 @@ class Drone:
             other_id, at_s = conflict
             raise TrafficConflict(self.hub.drones[other_id].name, other_id, at_s, traffic.earliest_start(tl, others))
 
-    async def fly_route(self, msg: dict) -> None:
+    async def fly_route(self, msg: dict, user: str) -> None:
         """
         Checks the route against the other drones (unless "ignoreTraffic"), then uploads it as
         a mission and starts it, arming first from the ground; with "waitS", starts it that
-        much later instead.
+        much later instead. "plan" (plans.py) is what the history keeps.
         """
         s = self.s
         points = route.parse_points(msg.get("points"), {"lat": s["lat"], "lon": s["lon"], "inAir": s["inAir"]}, self.hub.config["ceilingM"])
+        plan = plans.clean_plan(msg["plan"]) if msg.get("plan") is not None else plans.plan_from_points(points)
         wait = msg.get("waitS") or 0
         if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not 0 <= wait <= traffic.MAX_START_WAIT_S:
             raise ValueError(f"waitS must be 0 to {traffic.MAX_START_WAIT_S:.0f} s")
         if msg.get("ignoreTraffic") is not True:  # the flight home mustn't be refused (the in-flight guard still applies)
             self.check_traffic(points, float(wait))
         route_id = str(msg.get("routeId") or "")
+        self.route_plan, self.route_user = plan, user
         if wait > 0:
             self.route = {"id": route_id, "current": 0, "total": len(points), "state": "waiting"}
             self.route_points = points
@@ -586,7 +616,7 @@ class Drone:
             self.hub.broadcast_status()
             asyncio.create_task(self.start_later(self.route))
             return
-        await self.start_route(points, route_id)
+        await self.start_route(points, route_id, plan, user)
 
     async def start_later(self, r: dict) -> None:
         """A waiting route's start: checked again first (other drones may have changed plans)."""
@@ -595,14 +625,14 @@ class Drone:
             return  # cancelled or replaced meanwhile
         try:
             self.check_traffic(self.route_points, 0.0)
-            await self.start_route(self.route_points, r["id"])
+            await self.start_route(self.route_points, r["id"], self.route_plan or plans.plan_from_points(self.route_points), self.route_user)
         except Exception as e:  # noqa: BLE001
             r["state"] = "stopped"
             self.log.warning("Waiting route not started: %s", e)
             self.hub.broadcast_notice(self.id, f"The route didn't start: {e}")
             self.hub.broadcast_status()
 
-    async def start_route(self, points: list[dict], route_id: str) -> None:
+    async def start_route(self, points: list[dict], route_id: str, plan: dict, user: str) -> None:
         a = self.px4.action
         s = self.s
         if not s["inAir"] and s["armed"] and s["flightMode"] == "Offboard":
@@ -624,7 +654,36 @@ class Drone:
         except Exception:
             await self.forget_route()
             raise
+        self.open_run(plan, user)
         self.log.info("Route started: %d points", len(points))
+
+    # --- route history (store.py) --------------------------------------------------
+
+    def open_run(self, plan: dict, user: str) -> None:
+        """A route started: its history row (still open: how it went comes later)."""
+        self.close_run("stopped", "another route replaced it")
+        try:
+            run_id = self.hub.store.start_run(self.id, self.name, user, plan, self.s["battery"])
+        except Exception as e:  # noqa: BLE001 - flying matters more than the record
+            self.log.warning("Couldn't record the route in the history: %s", e)
+            return
+        self.run = {"id": run_id, "last": (self.s["lat"], self.s["lon"]), "distance": 0.0}
+
+    def add_run_distance(self, lat: float, lon: float) -> None:
+        last = self.run["last"]
+        d = math.hypot((lon - last[1]) * 111_320 * math.cos(math.radians(lat)), (lat - last[0]) * 110_574)
+        if d >= 1.0:  # skip GPS jitter while hovering
+            self.run["distance"] += d
+            self.run["last"] = (lat, lon)
+
+    def close_run(self, result: str, note: str | None = None) -> None:
+        run, self.run = self.run, None
+        if not run:
+            return
+        try:
+            self.hub.store.finish_run(run["id"], result, run["distance"], self.s["battery"], note)
+        except Exception as e:  # noqa: BLE001
+            self.log.warning("Couldn't finish the route's history entry: %s", e)
 
     async def watch_flight_mode(self) -> None:
         async for mode in self.px4.telemetry.flight_mode():
@@ -649,7 +708,7 @@ class Drone:
         async for h in self.px4.telemetry.home():
             self.s["home"] = {"lat": h.latitude_deg, "lon": h.longitude_deg, "altAmslM": h.absolute_altitude_m}
 
-    async def run_command(self, action: str, msg: dict) -> None:
+    async def run_command(self, action: str, msg: dict, user: str = "") -> None:
         a = self.px4.action
         if action == "returnAlt":
             # A setting, not a flight command: leave keyboard flying alone.
@@ -691,7 +750,7 @@ class Drone:
         # And from a route (a new route replaces it).
         self.stop_route(action)
         if action == "flyRoute":
-            await self.fly_route(msg)
+            await self.fly_route(msg, user)
         elif action == "takeoff":
             alt = float(msg.get("altitudeM") or DEFAULT_TAKEOFF_ALT_M)
             alt = max(2.0, min(self.hub.config["ceilingM"], alt))

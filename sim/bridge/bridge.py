@@ -148,6 +148,7 @@ from websockets.asyncio.server import ServerConnection, broadcast, serve
 from websockets.exceptions import ConnectionClosed
 
 import compose
+import plans
 import store
 import traffic
 from drone import RATE_HZ, Drone, TrafficConflict
@@ -278,6 +279,8 @@ class Bridge:
         self.clients: set[ServerConnection] = set()
         self.sessions: dict[ServerConnection, dict] = {}
         self.store = store.Store()
+        if n := self.store.interrupt_open_runs():
+            log.info("History: %d route(s) left open by the last run of the bridge, marked interrupted", n)
         # Wrong passwords per user name: (count, time of the last one).
         self.login_fails: dict[str, tuple[int, float]] = {}
         # The sim config, shared by every drone.
@@ -557,9 +560,26 @@ class Bridge:
         reply = {"type": "ack", "id": msg.get("id"), "ok": True, "error": None}
         drone = self.drones.get(msg.get("droneId"))
         try:
-            if not self.can_fly(ws):
+            if action == "history":
+                # Reading, for everyone logged in (viewers too).
+                drone_id = msg.get("droneId") if isinstance(msg.get("droneId"), int) else None
+                limit = msg.get("limit") if isinstance(msg.get("limit"), int) else 50
+                reply["runs"] = self.store.runs(limit, drone_id)
+            elif action == "templates":
+                reply["templates"] = self.store.templates()
+            elif not self.can_fly(ws):
                 raise ValueError("You're logged in as a viewer: you can watch, not fly")
-            if action == "config":
+            elif action == "saveTemplate":
+                plan = plans.clean_plan(msg.get("plan"))
+                if plan["kind"] != "route":
+                    raise ValueError("Only a planned route can be saved")
+                user = self.sessions[ws]["user"]["name"]
+                reply["template"] = self.store.save_template(msg.get("name"), plan, user, msg.get("replace") is True)
+                log.info("Saved route %r (%s) by %s", reply["template"]["name"], ", ".join(plans.stop_names(plan)), user)
+            elif action == "deleteTemplate":
+                self.store.delete_template(msg.get("templateId"))
+                log.info("Saved route %s deleted by %s", msg.get("templateId"), self.sessions[ws]["user"]["name"])
+            elif action == "config":
                 # A setting, not a flight command: works without PX4, leaves keyboard flying alone.
                 await self.update_config(msg.get("config"))
                 log.info("Sim config changed: %s", ", ".join(sorted(msg["config"])))
@@ -587,7 +607,7 @@ class Bridge:
             else:
                 level = log.debug if action in ("returnAlt", "returnPath") else log.info
                 level("Command for %s: %s", drone.name, action)
-                await drone.run_command(action, msg)
+                await drone.run_command(action, msg, self.sessions[ws]["user"]["name"])
         except Exception as e:  # noqa: BLE001 - report the refusal (PX4's or ours) back to the user
             if isinstance(e, TrafficConflict):
                 reply["traffic"] = e.detail()

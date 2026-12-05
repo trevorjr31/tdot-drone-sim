@@ -101,6 +101,60 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(version, len(store.MIGRATIONS))
 
 
+PLAN = {"kind": "route", "stops": [{"lat": 43.65, "lon": -79.38, "label": "Union"}], "ending": "hover", "altM": 30.0, "text": None}
+
+
+class HistoryTest(unittest.TestCase):
+    def setUp(self):
+        self.store = store.Store(":memory:")
+
+    def test_a_run_is_recorded_and_finished(self):
+        run_id = self.store.start_run(2, "Drone 2", "ann", PLAN, 0.95)
+        self.store.finish_run(run_id, "done", 312.44, 0.91)
+        (run,) = self.store.runs()
+        self.assertEqual((run["droneId"], run["droneName"], run["user"], run["kind"]), (2, "Drone 2", "ann", "route"))
+        self.assertEqual((run["result"], run["distanceM"], run["batteryStart"], run["batteryEnd"]), ("done", 312.4, 0.95, 0.91))
+        self.assertEqual(run["plan"], PLAN)
+        self.assertIsNotNone(run["endedAt"])
+        # Finished once: a second finish changes nothing.
+        self.store.finish_run(run_id, "stopped", 999, 0.5)
+        self.assertEqual(self.store.runs()[0]["result"], "done")
+
+    def test_newest_first_by_drone_and_open_runs_interrupted(self):
+        a = self.store.start_run(1, "Drone 1", "ann", PLAN, 1.0)
+        self.store.finish_run(a, "stopped", 10, 0.99, "landed by the pilot")
+        self.store.start_run(2, "Drone 2", "bob", PLAN, 1.0)  # left open: the bridge stopped
+        self.assertEqual([r["droneId"] for r in self.store.runs()], [2, 1])
+        self.assertEqual([r["droneId"] for r in self.store.runs(drone_id=1)], [1])
+        self.assertEqual(self.store.interrupt_open_runs(), 1)
+        self.assertEqual(self.store.runs()[0]["result"], "interrupted")
+        self.assertEqual(len(self.store.runs(limit=1)), 1)
+
+
+class TemplateTest(unittest.TestCase):
+    def setUp(self):
+        self.store = store.Store(":memory:")
+
+    def test_save_list_replace_delete(self):
+        t = self.store.save_template("  Union   loop ", PLAN, "ann")
+        self.assertEqual((t["name"], t["createdBy"], t["plan"]), ("Union loop", "ann", PLAN))
+        # Same name (any case): refused unless replacing.
+        with self.assertRaisesRegex(store.StoreError, "already"):
+            self.store.save_template("union LOOP", PLAN, "bob")
+        moved = {**PLAN, "altM": 50.0}
+        t2 = self.store.save_template("union LOOP", moved, "bob", replace=True)
+        self.assertEqual((t2["id"], t2["plan"]["altM"], t2["createdBy"]), (t["id"], 50.0, "ann"))
+        self.store.save_template("Another", PLAN, "ann")
+        self.assertEqual([x["name"] for x in self.store.templates()], ["Another", "union LOOP"])
+        self.store.delete_template(t["id"])
+        self.assertEqual([x["name"] for x in self.store.templates()], ["Another"])
+        with self.assertRaises(store.StoreError):
+            self.store.delete_template(t["id"])
+        for bad in ("", "   ", "x" * 61, None):
+            with self.assertRaises(store.StoreError):
+                self.store.save_template(bad, PLAN, "ann")
+
+
 class UsersCommandTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()

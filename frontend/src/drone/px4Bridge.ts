@@ -1,5 +1,6 @@
 import type { VelocityCommand } from './keyboardFlight'
 import { parseComposePlan, type ComposePlan } from './routeCompose'
+import { parseRuns, parseSavedRoute, parseSavedRoutes, type HistoryRun, type RoutePlan, type SavedRoute } from './routeLibrary'
 import type { MissionItem } from './routePlan'
 import { parseSimConfig, type SimConfig } from './simConfig'
 import type { DroneSource, DroneState } from './types'
@@ -62,6 +63,8 @@ export type Px4CommandParams = {
   points?: MissionItem[]
   /** flyRoute: an id the bridge reports the route by. */
   routeId?: string
+  /** flyRoute: the route as planned (stops, ending, height, words), for the history. */
+  plan?: RoutePlan
   /** flyRoute: start it this many seconds from now (to let another drone pass). */
   waitS?: number
   /**
@@ -295,7 +298,7 @@ export class BridgeConnection {
   private readonly droneListeners = new Listeners<DroneInfo[]>()
   readonly userListeners = new Listeners<BridgeUser | null>()
   readonly aiListeners = new Listeners<boolean>()
-  private readonly pending = new Map<string, { resolve: (ack: { plan?: unknown }) => void; reject: (e: Error) => void; timer: number }>()
+  private readonly pending = new Map<string, { resolve: (ack: Record<string, unknown>) => void; reject: (e: Error) => void; timer: number }>()
   /** A login form submission waiting for the bridge's answer. */
   private loginWait: { resolve: () => void; reject: (e: Error) => void } | null = null
   /** The saved session was sent and not answered yet. */
@@ -405,12 +408,36 @@ export class BridgeConnection {
     return plan
   }
 
+  /** The latest routes flown, newest first (every drone, or one). */
+  async history(droneId?: number, limit = 50): Promise<HistoryRun[]> {
+    const ack = await this.send('history', { droneId, limit }, COMMAND_TIMEOUT_MS, 'No reply from the bridge')
+    return parseRuns(ack.runs)
+  }
+
+  /** The saved routes (templates), by name. */
+  async savedRoutes(): Promise<SavedRoute[]> {
+    const ack = await this.send('templates', {}, COMMAND_TIMEOUT_MS, 'No reply from the bridge')
+    return parseSavedRoutes(ack.templates)
+  }
+
+  /** Save a plan under a name (refused if the name is taken, unless `replace`). */
+  async saveRoute(name: string, plan: RoutePlan, replace = false): Promise<SavedRoute> {
+    const ack = await this.send('saveTemplate', { name, plan, replace }, COMMAND_TIMEOUT_MS, 'No reply from the bridge')
+    const saved = parseSavedRoute(ack.template)
+    if (!saved) throw new Error('The bridge didn’t save it')
+    return saved
+  }
+
+  deleteSavedRoute(templateId: number): Promise<unknown> {
+    return this.send('deleteTemplate', { templateId }, COMMAND_TIMEOUT_MS, 'No reply from the bridge')
+  }
+
   /** Keyboard flying for one drone: fire-and-forget (the bridge streams it to PX4). */
   sendVelocity(droneId: number, v: VelocityCommand) {
     if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: 'velocity', droneId, ...v }))
   }
 
-  send(action: string, params: object, timeoutMs: number, timeoutMessage: string): Promise<{ plan?: unknown }> {
+  send(action: string, params: object, timeoutMs: number, timeoutMessage: string): Promise<Record<string, unknown>> {
     const ws = this.ws
     if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error('Not connected to the bridge'))
     const id = crypto.randomUUID()

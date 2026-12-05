@@ -1462,3 +1462,97 @@ body,
   color: #ffb3b9;
   list-style: disc;
 }
+
+/* Saved routes and the route history (RouteLibrary). */
+.route-library__body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 12px 12px;
+  max-height: 45vh;
+  overflow-y: auto;
+}
+
+.route-library__tabs {
+  display: flex;
+  gap: 4px;
+}
+
+.route-library__tabs button {
+  flex: 1;
+  padding: 5px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.route-library__tabs button.is-selected {
+  background: rgba(255, 255, 255, 0.12);
+  font-weight: 600;
+}
+
+.route-library__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.route-library__item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.route-library__title {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.route-library__hint {
+  font-size: 11px;
+  opacity: 0.8;
+}
+
+.route-library__hint.is-good {
+  color: #8fe3a4;
+  opacity: 1;
+}
+
+.route-library__hint.is-bad {
+  color: #ffb3b9;
+  opacity: 1;
+}
+
+.route-library__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.route-library__save {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.route-library__name {
+  padding: 6px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.25);
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+}

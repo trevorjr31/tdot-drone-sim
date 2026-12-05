@@ -15,6 +15,7 @@ import {
   type Px4CommandParams,
 } from './px4Bridge'
 import type { CrashSite } from './crash'
+import type { RoutePlan } from './routeLibrary'
 import { useCollisions } from './useCollisions'
 import { loadMassingIndex, loadMassingTile, loadPlaces } from '../data/torontoData'
 import { namedPlace, nearestPlaces } from '../places/nearby'
@@ -727,9 +728,11 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
         returnFrom = joined.returnFrom
       }
       const { items, stepOf } = missionItems(start, plan.steps)
+      // What the history keeps (and "Fly again" loads): the plan, not the mission points.
+      const record: RoutePlan = { kind: 'route', stops: routeStops, ending: routeEnding, altM, text: compose.state === 'done' ? compose.text : null }
       const fly = async (waitS?: number): Promise<StartResult> => {
         const id = crypto.randomUUID()
-        if (!(await px4Command('flyRoute', { points: items, routeId: id, waitS }))) {
+        if (!(await px4Command('flyRoute', { points: items, routeId: id, waitS, plan: record }))) {
           // Meets another drone: start it once that one has passed (a fleet start does that
           // straight away; otherwise it's offered).
           const err = lastErrorRef.current
@@ -748,7 +751,7 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
       }
       return fly()
     },
-    [routeStops, routeSafety, updateRun, routeEnding, px4Command, droneView, px4],
+    [routeStops, routeSafety, updateRun, routeEnding, px4Command, droneView, px4, compose],
   )
 
   /** Leave the autopilot: the drone holds where it is and the manual controls take over. */
@@ -820,7 +823,8 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
     const steps = returnSteps(start, check.path, check.legMinSafeM, RETURN_MIN_ALT_M, config.afterReturn === 'land')
     const { items, stepOf } = missionItems(start, steps)
     const id = crypto.randomUUID()
-    if (!(await px4Command('flyRoute', { points: items, routeId: id, ignoreTraffic: true })))
+    const record: RoutePlan = { kind: 'return', stops: [], ending: config.afterReturn === 'land' ? 'land' : 'hover', altM: RETURN_MIN_ALT_M, text: null }
+    if (!(await px4Command('flyRoute', { points: items, routeId: id, ignoreTraffic: true, plan: record })))
       return pxReturn('Couldn’t start the flight home round the buildings: PX4 is flying straight home (watch for tall buildings).')
     setMission('free')
     setRouteStops([])
@@ -1002,6 +1006,29 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
     [px4, applyComposed, onFleetPlan],
   )
 
+  /**
+   * A saved route or one from the history, into the planner (to check and start as usual,
+   * planned afresh from where this drone is). Not while it flies a route. `from` names it.
+   */
+  const loadPlan = useCallback(
+    (plan: RoutePlan, from: string): boolean => {
+      if (autopilot || plan.kind !== 'route' || !plan.stops.length) return false
+      homeOnlyRef.current = false
+      setRouteStops(plan.stops)
+      setRouteEnding(plan.ending)
+      if (plan.altM !== null) setComposedAltM((prev) => ({ altM: plan.altM!, id: (prev?.id ?? 0) + 1 }))
+      setCompose(plan.text ? { state: 'done', text: plan.text, summary: `From ${from}.`, notes: [] } : { state: 'idle' })
+      setMission('route')
+      return true
+    },
+    [autopilot],
+  )
+  /** The route being planned, to save (null when there's none). */
+  const plannedRoute: RoutePlan | null =
+    mission === 'route' && !autopilot && routeStops.length
+      ? { kind: 'route', stops: routeStops, ending: routeEnding, altM: planAltM, text: compose.state === 'done' ? compose.text : null }
+      : null
+
   return {
     /** Drone state for the 3D view (CesiumViewer prop). */
     source: px4,
@@ -1080,6 +1107,8 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
     mine,
     /** Keeping clear of another drone right now (for the drone picker). */
     traffic,
+    /** Saved routes and the history (App's route library). */
+    library: { loadPlan, plannedRoute, autopilot },
     /** For a plan for several drones (App's fleet plan). */
     fleet: {
       /** Load this drone's steps into its planner. */

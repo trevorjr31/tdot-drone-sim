@@ -103,7 +103,7 @@ A pilot's own command (Pause, Take over controls, a fly-to) ends a hold straight
 
 The bridge keeps what it saves in `data/` in the project, mounted into its
 container at `/config` and git-ignored: `sim-config.json` (the sim settings) and `tdot.db`
-(SQLite: users and sessions; `tdot.db-wal` and `tdot.db-shm` are SQLite's working files and
+(SQLite: users and sessions, the route history and saved routes; `tdot.db-wal` and `tdot.db-shm` are SQLite's working files and
 belong with it). It survives restarts and rebuilds; deleting the folder starts afresh (no
 users, default settings). To back up the database in one file while the bridge runs:
 
@@ -314,11 +314,38 @@ Each request costs roughly 1–3 cents (Opus 5.5 at $4 / $20 per million tokens 
 The bridge's unit tests for it use a fake client, no key needed:
 
 ```bash
-docker run --rm --entrypoint python tdot/px4-bridge:dev -m unittest compose_test route_test store_test traffic_test -v
+docker run --rm --entrypoint python tdot/px4-bridge:dev -m unittest compose_test plans_test route_test store_test traffic_test -v
 ```
 
 (`route_test` checks the route points the bridge accepts for missions; `store_test` the
-user accounts, password checks and sessions, and the `users.py` command.)
+user accounts, password checks and sessions, the route history and saved routes, and the
+`users.py` command; `plans_test` the route plans they keep.)
+
+### Route history and saved routes
+
+The **Saved routes & history** card (under the drone panel) lists every route flown and
+the routes saved by name, kept by the bridge in `tdot.db`, so everyone logged in sees the
+same lists.
+
+- **History**: each route and flight home, newest first: when, which drone, who flew it,
+  its stops and how it ended ("Done", "Stopped: landed by the pilot", "Stopped: keyboard
+  flying took over", "Interrupted" if the bridge restarted mid-route), the distance flown
+  and the battery used. The bridge opens a run when PX4 accepts a route and closes it when
+  the route ends, however that happens.
+- **Fly again** loads a past route into the viewed drone's planner, and **Load into …**
+  does the same for a saved route. Check it and press **Take off** as usual.
+- **Save the route planned for …** (or **Save…** on a past route) names it. A name that's
+  taken asks to replace it. **Delete…** asks first.
+
+Both keep the route's plan, not PX4's mission points: the stops with their names, hovers
+and circles, how it ends, the height and the words it was described in. The mission
+depends on where the drone starts (its take-off, each leg's height over the buildings),
+so a route loaded again is planned and checked afresh from the drone it's loaded into,
+which may be a different drone, somewhere else. Viewers can read both lists; only pilots
+can fly, save or delete. A route started without a plan (an older app, the smoke tests)
+is kept as its stopping points, named "Point 1", "Point 2", …. See
+[sim/bridge/plans.py](sim/bridge/plans.py), [sim/bridge/store.py](sim/bridge/store.py)
+and [frontend/src/components/RouteLibrary.tsx](frontend/src/components/RouteLibrary.tsx).
 
 ### Smoke tests
 
@@ -329,7 +356,9 @@ viewer can't fly, the session token logs back in), checks all three drones repor
 their own homes, takes control of drone 1 (`E2E_DRONE` picks another; a command before
 that is refused), checks the geofence is loaded and the 20 Hz state rate, flies a route as
 a mission (take off, a stop, a hover, a pause and resume, a turning point, then land at the
-right spot; a route from the ground without a take-off is refused), flies forward
+right spot; a route from the ground without a take-off is refused), checks the route's
+entry in the history (who, which drone, done, distance, battery) and saves, replaces,
+lists and deletes a saved route (a viewer can read the history but not save), flies forward
 with keyboard-style velocity messages, checks the hover and hand-back to Hold, flies to a
 point 60 m north, sets a return height and checks Return climbs to it before heading home,
 checks bad sim settings are refused and a good one is saved and reported,

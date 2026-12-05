@@ -9,10 +9,12 @@ import { LayerList } from './components/LayerList'
 import { SettingsMenu, SettingsSection } from './components/SettingsMenu'
 import { DronePicker } from './components/DronePicker'
 import { FleetPlan } from './components/FleetPlan'
+import { RouteLibrary } from './components/RouteLibrary'
 import type { DroneView } from './drone/droneView'
 import { useDrone } from './drone/useDrone'
 import { useFleet } from './drone/useFleet'
 import { useFleetPlan, useFleetSlots } from './drone/useFleetPlan'
+import { useRouteLibrary } from './drone/useRouteLibrary'
 import { SearchBox } from './components/SearchBox'
 import type { MapApi } from './places/types'
 import { LAYERS, loadVisibility, saveVisibility, type LayerId, type LayerStatus, type LayerVisibility } from './layers/layerState'
@@ -48,6 +50,19 @@ function App() {
   const slots = [d1, d2, d3]
   useFleetSlots(fleetPlan, slots)
   const drone = slots[selectedId - 1] ?? d1
+
+  // Saved routes and the history (fetched while the card is open).
+  const [libraryOpen, setLibraryOpen] = useState(false)
+  const library = useRouteLibrary(fleet.connection, libraryOpen, fleet.auth.status === 'connected')
+  const viewedName = drone.panel.px4.name
+  const loadBlocked =
+    fleet.auth.user?.role !== 'pilot'
+      ? 'You’re logged in as a viewer: you can look, not fly.'
+      : !drone.mine
+        ? `Take control of ${viewedName} to fly one of these.`
+        : drone.library.autopilot
+          ? `${viewedName} is flying a route: take over first.`
+          : null
 
   // The search box lives in the drone card's Plan a route step: a chosen place is marked
   // on the map and becomes the route's destination.
@@ -144,6 +159,20 @@ function App() {
           />
         )}
         <DronePanel {...drone.panel} routeSearch={<SearchBox api={searchApi} />} />
+        <RouteLibrary
+          open={libraryOpen}
+          onToggle={() => setLibraryOpen((o) => !o)}
+          saved={library.saved}
+          runs={library.runs}
+          error={library.error}
+          droneName={viewedName}
+          loadBlocked={loadBlocked}
+          onLoad={(plan, from) => drone.library.loadPlan(plan, from)}
+          planned={drone.library.plannedRoute}
+          canEdit={fleet.auth.user?.role === 'pilot'}
+          onSave={library.save}
+          onDelete={library.remove}
+        />
       </aside>
       <SettingsMenu>
         {fleet.auth.user && (
