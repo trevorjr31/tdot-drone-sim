@@ -44,6 +44,11 @@ STOP_REASONS = {
 }
 
 
+# A roof landing stops this far above the roof and holds there (PX4 can only land at ground
+# level in the sim). Clear of the app's crash check, which counts 2.5 m above a roof as a hit.
+ROOF_HOVER_M = 4.0
+
+
 class TrafficConflict(ValueError):
     """A route that would meet another drone: who, when, and how long a wait would clear it."""
 
@@ -200,6 +205,9 @@ class Drone:
         self.route_user = ""
         # The schedule that started it ({"id", "name"}), or None.
         self.route_schedule: dict | None = None
+        # On a roof (simulated, see "Roof landings" in bridge.py): {"name", "heightM"} while it
+        # hovers above the roof a route "landed" on, until anything moves it; else None.
+        self.roof: dict | None = None
         # The open history row while a route flies: {"id", "last": (lat, lon), "distance"}.
         self.run: dict | None = None
         # The route's checked points (for other routes' conflict checks), and the last fly-to.
@@ -372,6 +380,7 @@ class Drone:
         self.return_alt = None
         self.close_run("stopped", "PX4 restarted")
         self.route = None  # a fresh PX4 has no mission
+        self.roof = None
         try:
             # Saved values would override the defaults the bridge sets; one save, before anything flies.
             # A few at a time: PX4's console cuts long lines into separate commands.
@@ -440,7 +449,8 @@ class Drone:
                 continue
             if not self.hub.config["batteryLoad"]:
                 continue  # fixed rate: apply_config set it
-            target = drain_factor(s["inAir"], s["climbRateMs"], s["groundSpeedMs"])
+            # On a roof it's "landed": idle drain, as on the ground, though PX4 is hovering.
+            target = drain_factor(s["inAir"] and not self.roof, s["climbRateMs"], s["groundSpeedMs"])
             self.drain_load += 0.4 * (target - self.drain_load)  # smooth over a few seconds
             sent = self.drain_sent
             if sent is not None and abs(self.drain_load - sent) / sent < BATTERY_LOAD_MIN_CHANGE:
@@ -539,6 +549,8 @@ class Drone:
         async for in_air in self.px4.telemetry.in_air():
             landed = self.s["inAir"] and not in_air
             self.s["inAir"] = in_air
+            if landed:
+                self.leave_roof("it landed")
             if landed and self.route:
                 # Landed (the route's end, or it was stopped): its mission is no use any more.
                 asyncio.create_task(self.forget_route())
@@ -553,7 +565,14 @@ class Drone:
             if p.current >= p.total:
                 r["state"] = "done"
                 self.log.info("Route done")
-                self.close_run("done")
+                if r.get("roof"):
+                    # PX4 holds over its last point, just above the roof: "landed" there.
+                    self.roof = r["roof"]
+                    name = r["roof"]["name"] or "a building"
+                    self.log.info("On the roof of %s (simulated: hovering %.0f m above it)", name, ROOF_HOVER_M)
+                    self.close_run("done", f"landed on the roof of {name} (simulated)")
+                else:
+                    self.close_run("done")
             self.hub.broadcast_status()
 
     async def forget_route(self) -> None:
@@ -574,6 +593,13 @@ class Drone:
         self.return_path_points = 0
         self.log.info("Route cleared")
         self.hub.broadcast_status()
+
+    def leave_roof(self, why: str) -> None:
+        """Something moved the drone off the roof it "landed" on (a command, keyboard, PX4, a reset)."""
+        if self.roof:
+            self.log.info("Off the roof of %s (%s)", self.roof["name"] or "a building", why)
+            self.roof = None
+            self.hub.broadcast_status()
 
     def stop_route(self, why: str) -> None:
         """Something else took over from the route: PX4 keeps its mission (for Return) until replaced."""
@@ -615,16 +641,17 @@ class Drone:
         if msg.get("ignoreTraffic") is not True:  # the flight home mustn't be refused (the in-flight guard still applies)
             self.check_traffic(points, float(wait))
         route_id = str(msg.get("routeId") or "")
+        roof = route.parse_roof(msg.get("roof"), points)
         self.route_plan, self.route_user, self.route_schedule = plan, user, schedule
         if wait > 0:
-            self.route = {"id": route_id, "current": 0, "total": len(points), "state": "waiting"}
+            self.route = {"id": route_id, "current": 0, "total": len(points), "state": "waiting", "roof": roof}
             self.route_points = points
             self.route_starts_at = time.monotonic() + wait
             self.log.info("Route waiting %.0f s for the way to clear", wait)
             self.hub.broadcast_status()
             asyncio.create_task(self.start_later(self.route))
             return
-        await self.start_route(points, route_id, plan, user)
+        await self.start_route(points, route_id, plan, user, roof)
 
     async def start_later(self, r: dict) -> None:
         """A waiting route's start: checked again first (other drones may have changed plans)."""
@@ -633,7 +660,7 @@ class Drone:
             return  # cancelled or replaced meanwhile
         try:
             self.check_traffic(self.route_points, 0.0)
-            await self.start_route(self.route_points, r["id"], self.route_plan or plans.plan_from_points(self.route_points), self.route_user)
+            await self.start_route(self.route_points, r["id"], self.route_plan or plans.plan_from_points(self.route_points), self.route_user, r.get("roof"))
         except Exception as e:  # noqa: BLE001
             r["state"] = "stopped"
             self.log.warning("Waiting route not started: %s", e)
@@ -646,7 +673,7 @@ class Drone:
                 except Exception as err:  # noqa: BLE001
                     self.log.warning("Couldn't record the skipped run: %s", err)
 
-    async def start_route(self, points: list[dict], route_id: str, plan: dict, user: str) -> None:
+    async def start_route(self, points: list[dict], route_id: str, plan: dict, user: str, roof: dict | None = None) -> None:
         a = self.px4.action
         s = self.s
         if not s["inAir"] and s["armed"] and s["flightMode"] == "Offboard":
@@ -656,7 +683,7 @@ class Drone:
         await self.px4.mission.set_return_to_launch_after_mission(False)
         await self.px4.mission.upload_mission(MissionPlan(route.mission_items(points)))
         self.return_path_points = 0
-        self.route = {"id": route_id, "current": 0, "total": len(points), "state": "flying"}
+        self.route = {"id": route_id, "current": 0, "total": len(points), "state": "flying", "roof": roof}
         self.route_points = points
         self.route_started_at = time.monotonic()
         self.hub.broadcast_status()
@@ -727,6 +754,8 @@ class Drone:
         async for mode in self.px4.telemetry.flight_mode():
             self.s["flightMode"] = FLIGHT_MODE_LABELS.get(mode.name, mode.name.replace("_", " ").title())
             # PX4 left the route on its own (low-battery Return, geofence, another ground station, …).
+            if self.roof and mode.name not in ("MISSION", "HOLD"):
+                self.leave_roof(f"PX4 switched to {self.s['flightMode']}")  # e.g. a low-battery Return
             r = self.route
             if r and r["state"] == "flying" and mode.name != "MISSION" and time.monotonic() - self.route_started_at > ROUTE_MODE_GRACE_S:
                 self.stop_route(f"PX4 switched to {self.s['flightMode']}")
@@ -830,6 +859,8 @@ class Drone:
             self.goto_target = (lat, lon, home["altAmslM"] + rel)
         else:
             raise ValueError(f"Unknown action: {action}")
+        # Done (not refused): off a roof it "landed" on.
+        self.leave_roof(action)
 
     async def reset_px4(self) -> None:
         """Restart PX4 so the drone is back on the ground at home (e.g. after a crash)."""
@@ -899,6 +930,7 @@ class Drone:
             self.offboard_started_at = time.monotonic()
             self.offboard_active = True
             self.stop_route("keyboard")
+            self.leave_roof("keyboard flying")
             self.log.info("Keyboard flying: offboard started")
             asyncio.create_task(self.stream_offboard())
         except Exception as e:  # noqa: BLE001
@@ -1037,6 +1069,7 @@ class Drone:
             if self.route and self.route["state"] == "waiting"
             else self.route,
             "traffic": {"with": self.traffic["with"], "action": self.traffic["action"]} if self.traffic else None,
+            "roof": self.roof,
         }
 
     def state(self) -> dict | None:

@@ -158,12 +158,12 @@ export class RouteSafety {
     return { highest, minSafeRelAltM: safe(highest), destHighest, destMinSafeRelAltM: safe(destHighest) }
   }
 
-  /** The building at a point (the tallest, if footprints overlap): its name or address, if any, and height. */
-  async buildingAt(at: LatLon): Promise<{ name: string | null; heightM: number } | null> {
+  /** The building at a point (the tallest, if footprints overlap): its name or address, if any, height and roof (AMSL). */
+  async buildingAt(at: LatLon): Promise<{ name: string | null; heightM: number; roofM: number } | null> {
     const sets = await Promise.all(tilesOnRoute(this.index, at, at, 0).map((k) => this.tile(k)))
     const here = sets.flat().filter((b) => footprintContains(b, at.lon, at.lat))
     const tallest = here.reduce<Building | null>((t, b) => (!t || b.roofM > t.roofM ? b : t), null)
-    return tallest ? { name: buildingName(tallest), heightM: Math.round(tallest.roofM - tallest.groundM) } : null
+    return tallest ? { name: buildingName(tallest), heightM: Math.round(tallest.roofM - tallest.groundM), roofM: tallest.roofM } : null
   }
 
   /**

@@ -451,7 +451,7 @@ function resultText(r: HistoryRun): string {
     r.result === null
       ? 'Flying…'
       : r.result === 'done'
-        ? 'Done'
+        ? `Done${r.note ? `: ${r.note}` : ''}`
         : r.result === 'interrupted'
           ? 'Interrupted (the bridge restarted)'
           : `Stopped${r.note ? `: ${r.note}` : ''}`

@@ -127,6 +127,10 @@ MIGRATIONS = [
     ALTER TABLE runs_new RENAME TO runs;
     CREATE INDEX runs_started ON runs(started_at);
     """,
+    # A scheduled route that ends by "landing" on a roof (simulated): the building, JSON.
+    """
+    ALTER TABLE schedules ADD COLUMN roof TEXT;
+    """,
 ]
 MAX_TEMPLATE_NAME_CHARS = 60
 MAX_TEMPLATES = 500
@@ -409,7 +413,9 @@ class Store:
 
     # --- schedules (schedule.py) ---------------------------------------------------
 
-    def add_schedule(self, name, drone_id: int, plan: dict, points: list, battery_needed: float, spec: dict, user: str) -> dict:
+    def add_schedule(
+        self, name, drone_id: int, plan: dict, points: list, battery_needed: float, spec: dict, user: str, roof: dict | None = None
+    ) -> dict:
         """A route to fly at set times (spec, checked by schedule.clean_spec): refused if it never would."""
         name = self.check_template_name(name)
         next_at = schedule.next_after(spec, time.time())
@@ -418,9 +424,10 @@ class Store:
         if self.db.execute("SELECT COUNT(*) FROM schedules").fetchone()[0] >= schedule.MAX_SCHEDULES:
             raise StoreError(f"There are already {schedule.MAX_SCHEDULES} schedules: delete some first")
         schedule_id = self.db.execute(
-            """INSERT INTO schedules (name, drone_id, plan, points, battery_needed, spec, next_at, created_by, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (name, drone_id, json.dumps(plan), json.dumps(points), battery_needed, json.dumps(spec), next_at, user, time.time()),
+            """INSERT INTO schedules (name, drone_id, plan, points, battery_needed, spec, next_at, created_by, created_at, roof)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (name, drone_id, json.dumps(plan), json.dumps(points), battery_needed, json.dumps(spec), next_at, user, time.time(),
+             json.dumps(roof) if roof else None),
         ).lastrowid
         return self.schedule(schedule_id)
 
@@ -439,6 +446,7 @@ class Store:
             "lastAt": int(r["last_at"] * 1000) if r["last_at"] is not None else None,
             "lastResult": r["last_result"],
             "lastNote": r["last_note"],
+            "roof": json.loads(r["roof"]) if r["roof"] else None,
         }
 
     def schedule(self, schedule_id) -> dict:

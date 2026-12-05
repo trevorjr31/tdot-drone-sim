@@ -159,6 +159,10 @@ describe('route endings, hovers and circles', () => {
 
   it('lands at the last stop instead of descending, when the route ends by landing', () => {
     expect(routeSteps(ground, [a], [80], 40, 'land').slice(-1)).toEqual([{ kind: 'land', lat: a.lat, lon: a.lon }])
+    // On a roof (simulated): down to just above it and hold, no landing; as mission points, no land action.
+    const roof = routeSteps(ground, [a], [80], 40, 'land', 74)
+    expect(roof.slice(-1)).toEqual([{ kind: 'vertical', altM: 74, lat: a.lat, lon: a.lon, atStart: false }])
+    expect(missionItems(ground, roof).items.slice(-1)).toEqual([{ lat: a.lat, lon: a.lon, relAltM: 74 }])
   })
 
   it("doesn't descend at the end when it comes home after (Return climbs anyway)", () => {

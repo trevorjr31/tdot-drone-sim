@@ -167,6 +167,10 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual((sc["name"], sc["droneId"], sc["batteryNeeded"], sc["enabled"], sc["createdBy"]), ("Morning check", 2, 0.4, True, "ann"))
         self.assertGreater(sc["nextAt"], time.time() * 1000)
         self.assertEqual(self.store.schedule_points(sc["id"]), self.points)
+        self.assertIsNone(sc["roof"])
+        roofed = self.store.add_schedule("Roof", 2, PLAN, self.points, 0.4, {"at": "10:00", "days": [0]}, "ann", {"name": "City Hall", "heightM": 99})
+        self.assertEqual(roofed["roof"], {"name": "City Hall", "heightM": 99})
+        self.store.delete_schedule(roofed["id"])
         due = sc["nextAt"] / 1000
         self.assertEqual(self.store.due_schedules(due - 1), [])
         self.assertEqual([x["id"] for x in self.store.due_schedules(due)], [sc["id"]])

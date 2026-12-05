@@ -21,12 +21,15 @@ export function DroneHud({
   collision,
   battery: batteryInfo = null,
   showReadouts = true,
+  onRoof = false,
 }: {
   info: HudInfo | null
   collision?: CollisionInfo
   /** Battery level and minutes left (until PX4 lands where it is), while flying. */
   battery?: BatteryInfo | null
   showReadouts?: boolean
+  /** "Landed" on a roof (simulated: PX4 is holding just above it). */
+  onRoof?: boolean
 }) {
   const hudRef = useHeightVar('--hud-height')
   if (!info) return null
@@ -46,7 +49,9 @@ export function DroneHud({
       {showReadouts && (
         <>
           <div className="hud__status">
-            <span className={`hud__mode${state.armed ? ' is-armed' : ''}`}>{state.flightMode}</span>
+            <span className={`hud__mode${state.armed ? ' is-armed' : ''}`} title={onRoof ? 'Simulated roof landing: PX4 is holding just above the roof' : undefined}>
+              {onRoof ? 'On roof' : state.flightMode}
+            </span>
             <span className="hud__armed">{state.armed ? 'ARMED' : 'DISARMED'}</span>
           </div>
 

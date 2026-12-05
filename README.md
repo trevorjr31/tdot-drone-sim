@@ -266,6 +266,28 @@ While a route is loaded, PX4's own Return follows it backwards (its legs are cle
 buildings); the usual return path replaces it once the route is over, and landing clears
 it. See [sim/bridge/route.py](sim/bridge/route.py).
 
+### Roof landings (simulated)
+
+A route can end by landing on a roof: choose **Land** under **At the end** with the last stop
+on a building. In the sim, PX4 can only land at ground level, and ground level under a
+building is inside it. So the route flies in high enough to clear the building, comes down to
+4 m above the roof and holds there. 4 m keeps it clear of the crash check, which counts
+anything within 2.5 m of a roof as a hit. The planner says it's a simulated roof landing
+before take-off.
+
+Once it gets there, the drone counts as landed on that roof:
+
+- the drone panel says "Landed on the roof of …", with a note that it's simulated and
+  hovering, motors running;
+- the HUD shows "On roof", and the drone picker shows "On a roof";
+- the history records "Done: landed on the roof of … (simulated)";
+- the battery drains as if the drone were idling on the ground.
+
+Anything that moves it ends that: a command (a new route, Return, Land, take over), keyboard
+flying, PX4 switching mode on its own (a low-battery Return, for example), a landing or a
+reset. A refused command doesn't count. Scheduled routes can end on a roof too. A drone left
+on a roof isn't where its next scheduled run starts, so that run is skipped.
+
 ### Routes in words (Claude)
 
 **Plan a route** has a **Describe your route** box (shown when the bridge has an API key)
@@ -360,7 +382,7 @@ the schedules: when each flies next, how the last run went and the battery it ne
 
 The bridge has no building data to plan with, so the app works out the route's mission
 points when you schedule it, from where the drone is then, with the usual checks (buildings,
-ceiling, landing on a roof, battery). The bridge keeps them and flies those. Before each run
+ceiling, battery; a roof landing is simulated as above). The bridge keeps them and flies those. Before each run
 it checks that:
 
 - PX4 is up and the drone isn't being reset;
@@ -389,7 +411,8 @@ right spot; a route from the ground without a take-off is refused), checks the r
 entry in the history (who, which drone, done, distance, battery) and saves, replaces,
 lists and deletes a saved route (a viewer can read the history but not save), schedules a
 route from where the drone is and flies it now (skipped with too little battery, then flown;
-both in the history), flies forward
+both in the history), "lands" on a roof (it holds just above it, reported as on the roof
+until Land, which a refused command doesn't change), flies forward
 with keyboard-style velocity messages, checks the hover and hand-back to Hold, flies to a
 point 60 m north, sets a return height and checks Return climbs to it before heading home,
 checks bad sim settings are refused and a good one is saved and reported,

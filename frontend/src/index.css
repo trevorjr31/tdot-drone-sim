@@ -673,6 +673,22 @@ body,
   font-size: 12px;
 }
 
+.drone-panel__roof {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 193, 7, 0.4);
+  background: rgba(255, 193, 7, 0.12);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.drone-panel__roof-note {
+  opacity: 0.85;
+}
+
 .btn--small {
   flex: 0 0 auto;
   padding: 4px 10px;

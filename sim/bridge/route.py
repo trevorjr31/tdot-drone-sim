@@ -118,3 +118,18 @@ def mission_items(points: list[dict]) -> list[MissionItem]:
         )
         for p in points
     ]
+
+
+def parse_roof(raw, points: list[dict]) -> dict | None:
+    """flyRoute's "roof": the building a route ends by "landing" on, {"name", "heightM"}, or None."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("Bad roof")
+    h = raw.get("heightM")
+    if isinstance(h, bool) or not isinstance(h, (int, float)) or not 0 < h <= 1000:
+        raise ValueError("Bad roof height")
+    if points[-1].get("action") == "land":
+        raise ValueError("A roof landing ends above the roof, not with a landing")
+    name = raw.get("name")
+    return {"name": name.strip()[:200] if isinstance(name, str) and name.strip() else None, "heightM": round(float(h))}

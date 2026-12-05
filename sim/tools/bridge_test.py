@@ -5,7 +5,8 @@ with the session token), check every configured drone reports (each at its own h
 control of one (nothing before that), check the City of Toronto geofence is loaded, fly a planned route as a PX4 mission (take
 off, a stop, a hover, a pause, a circle point, land; then find it in the history and save,
 replace and delete it as a saved route), schedule a route and fly it now (skipped with
-too little battery, then flown; both in the history), take off, fly forward with keyboard-style
+too little battery, then flown; both in the history), "land" on a roof (simulated: it holds
+just above it, reported as on the roof, until Land), take off, fly forward with keyboard-style
 velocity messages, let go (hover, then PX4 Hold), fly to a point, climb into the 120 m
 ceiling (PX4 must switch to Return), crash (motors cut: it must fall and disarm), and
 reset (PX4 restarts: back on the ground at home, geofence uploaded again).
@@ -68,6 +69,7 @@ class Client:
         self.config: dict | None = None
         self.ai = False
         self.route: dict | None = None
+        self.roof: dict | None = None
         self.acks: dict[str, dict] = {}
         self.states_seen = 0
 
@@ -87,6 +89,7 @@ class Client:
                 self.geofence = d.get("geofence")
                 self.return_alt = d.get("returnAltM")
                 self.route = d.get("route")
+                self.roof = d.get("roof")
                 self.controller = d.get("controller")
                 self.config = msg.get("config")
                 self.ai = msg.get("ai") is True
@@ -373,6 +376,36 @@ async def main():
             sys.exit("FAIL: the schedules weren't deleted")
         print(f"Schedule: flown by hand, landed {landed:.1f} m from its end, in the history; paused, deleted")
         await c.until(lambda: c.route is None, 10, "scheduled route cleared after landing")
+        await asyncio.sleep(3)
+
+        # Roof landing (simulated): a route that ends by "landing" on a roof ends just above it
+        # (the app works out the height; any building will do here: the bridge has no building
+        # data) and holds there, reported as on the roof; a command takes it off.
+        here = (c.state["lat"], c.state["lon"])
+        east = (here[0], here[1] + 20 / (111_320 * math.cos(math.radians(here[0]))))
+        roof = {"name": "E2E test roof", "heightM": 4}
+        roof_points = [
+            {"lat": here[0], "lon": here[1], "relAltM": 15, "action": "takeoff"},
+            {"lat": east[0], "lon": east[1], "relAltM": 15},
+            {"lat": east[0], "lon": east[1], "relAltM": 8},
+        ]
+        await c.command("flyRoute", expect_refusal=True, routeId="roof-land", roof=roof, points=[*roof_points[:2], {**roof_points[1], "action": "land"}])
+        await c.command("flyRoute", routeId="roof-route", roof=roof, points=roof_points)
+        await c.until(lambda: c.roof is not None, 90, "on the roof")
+        if c.roof != roof or c.route["state"] != "done" or not c.state["inAir"] or abs(c.state["relAltM"] - 8) > 1.5:
+            sys.exit(f"FAIL: on the roof: {c.roof}, route {c.route}, at {c.state['relAltM']:.1f} m, in air {c.state['inAir']}")
+        run = (await c.command("history", droneId=DRONE_ID, limit=1))["runs"][0]
+        if run["result"] != "done" or "roof of E2E test roof" not in (run["note"] or ""):
+            sys.exit(f"FAIL: the roof landing in the history: {run}")
+        await c.command("flyRoute", expect_refusal=True, routeId="bad", points=[{"lat": 0, "lon": 0, "relAltM": 10}])
+        if c.roof is None:
+            sys.exit("FAIL: a refused command took it off the roof")
+        print(f"Roof landing: holding at {c.state['relAltM']:.1f} m, on the roof; in the history ({run['note']})")
+        await c.command("land")
+        await c.until(lambda: c.roof is None, 5, "off the roof after Land")
+        await c.until(lambda: not c.state["inAir"], 60, "landing from the roof")
+        await c.until(lambda: not c.state["armed"], 20, "disarmed after landing from the roof")
+        print("Roof landing: Land took it off the roof and down")
         await asyncio.sleep(3)
 
         await c.command("takeoff", altitudeM=TAKEOFF_ALT_M)

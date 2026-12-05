@@ -132,6 +132,7 @@ function App() {
                 controller: slot.controller,
                 mine: slot.mine,
                 traffic: slot.traffic,
+                onRoof: slot.onRoof !== null,
               }
             })}
             selectedId={selectedId}
@@ -255,7 +256,7 @@ function App() {
           (ODbL)
         </p>
       </SettingsMenu>
-      <DroneHud info={drone.hud} collision={drone.collision} battery={drone.battery} showReadouts={hudVisible} />
+      <DroneHud info={drone.hud} collision={drone.collision} battery={drone.battery} showReadouts={hudVisible} onRoof={drone.onRoof !== null} />
       {tilesStatus?.state === 'loading' && <div className="banner banner-info">Loading 3D Toronto…</div>}
       {tilesStatus?.state === 'error' && (
         <div className="banner">
