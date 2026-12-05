@@ -1,19 +1,26 @@
 import {
   CallbackPositionProperty,
+  BoxGeometry,
   CallbackProperty,
   Cartesian2,
   Cartesian3,
   Cartographic,
   Color,
-  ColorMaterialProperty,
+  ColorGeometryInstanceAttribute,
+  CylinderGeometry,
   DistanceDisplayCondition,
   Ellipsoid,
+  EllipsoidGeometry,
+  GeometryInstance,
   HeadingPitchRoll,
   HeightReference,
   LabelStyle,
   Math as CesiumMath,
+  Matrix3,
   Matrix4,
+  PerInstanceColorAppearance,
   PolylineDashMaterialProperty,
+  Primitive,
   Quaternion,
   Transforms,
   VerticalOrigin,
@@ -25,6 +32,7 @@ import { distanceM } from '../places/geo'
 import { crashState, type CrashSite } from './crash'
 import { lerpAngleDeg, StateBuffer } from './interpolate'
 import type { DroneSource, DroneState } from './types'
+import { droneColour } from './droneColours'
 
 /** Real quadcopter is ~0.5 m across; drawn larger so it's visible from the chase camera. */
 const VISUAL_SCALE = 4
@@ -44,6 +52,19 @@ const MAX_ZOOM_M = 30_000 // far enough to see the whole city around the drone
 const TRAIL_INTERVAL_MS = 400
 const TRAIL_MAX_POINTS = 600
 const HUD_INTERVAL_MS = 200
+/**
+ * The ground height under a drone comes from a pick render of the 3D tiles (scene.sampleHeight),
+ * about 50 ms each: done every HUD tick for three drones it took most of every frame and made
+ * keyboard flying lag. So a height is reused until the drone has moved GROUND_RESAMPLE_M (or it's
+ * GROUND_MAX_AGE_MS old: tiles sharpen as they load), and drones not being viewed are sampled at
+ * most every GROUND_INTERVAL_OTHER_MS.
+ */
+const GROUND_RESAMPLE_M = 2
+const GROUND_MAX_AGE_MS = 5000
+const GROUND_INTERVAL_OTHER_MS = 1000
+/** Ground heights (ellipsoid, metres) outside these are bad samples: Toronto is ~40–300 m with its tallest roofs. */
+const GROUND_MIN_M = -100
+const GROUND_MAX_M = 1000
 const POSE_REUSE_MS = 5
 
 /** Local frame with x = north (forward at heading 0), y = west, z = up. */
@@ -71,7 +92,7 @@ export type FlyToTarget = {
 /** A point on a planned route's path, metres above home; `atDrone` points sit over the drone. */
 export type PreviewPoint = { lat: number; lon: number; relAltM: number } | { atDrone: true; relAltM: number }
 
-/** A planned route, drawn grey: a labelled marker per stop and the path it will fly. */
+/** A planned route, drawn in the drone's colour: a labelled marker per stop and the path it will fly. */
 export type RoutePreview = {
   markers: { lat: number; lon: number; label: string }[]
   path: PreviewPoint[]
@@ -79,7 +100,6 @@ export type RoutePreview = {
   fromDrone: boolean
 }
 
-const PREVIEW_COLOUR = '#d1d1d6'
 
 export type { CrashSite } from './crash'
 
@@ -93,17 +113,30 @@ export type HudInfo = {
   distanceFromHomeM: number
 }
 
+type PartGeometry = BoxGeometry | CylinderGeometry | EllipsoidGeometry
+
+/** One piece of the drone model, in the body frame (see buildModel). */
 type Part = {
-  entity: Entity
+  id: string
+  geometry: PartGeometry
+  colour: Color
   /** Offset from the drone centre in the local frame (metres, before scaling). */
   offset: Cartesian3
   /** Extra rotation of the part relative to the drone body. */
   rotation: Quaternion
   /** Propeller: spins about its own axis while armed, this way round (1 or -1), from this angle. */
   spin?: { direction: 1 | -1; phase: number }
-  position: Cartesian3
-  orientation: Quaternion
+  /** Propeller blur disc: fades in with the rotor speed. */
+  blur?: boolean
 }
+
+/** A spinning propeller's primitive and where it sits on the body. */
+type Prop = { primitive: Primitive; local: Matrix4; rotation: Quaternion; spin: NonNullable<Part['spin']> }
+
+/** Every drone's model primitives, which ground samples must look through (see notGround). */
+const MODEL_PRIMITIVES = new Set<Primitive>()
+
+const BLUR_COLOUR = Color.fromCssColorString('#3c3f45')
 
 /**
  * Draws the drone in the Cesium scene from a DroneSource and drives the camera
@@ -114,9 +147,21 @@ type Part = {
  * drone so the view stays behind it.
  */
 export class DroneView {
+  /** This drone's colour (droneColours.ts): trail, planned path and stops, map dot. */
+  private readonly colour: string
   private readonly viewer: Viewer
   private readonly buffer = new StateBuffer()
+  /**
+   * The drone model as primitives built once in the body frame and moved with one matrix
+   * per frame: the body (everything that doesn't move), each propeller (spinning), and the
+   * propeller blur discs (fading). Entities with per-frame positions had their geometry
+   * rebuilt every frame: ~70 parts a drone took most of each frame.
+   */
   private readonly parts: Part[] = []
+  private body!: Primitive
+  private blur!: Primitive
+  private readonly props: Prop[] = []
+  private blurAlpha = -1
   /** Propellers: angle so far, and speed as a fraction of full (eases up when armed, down when not). */
   private rotorAngle = 0
   private rotorSpeed = 0
@@ -137,6 +182,9 @@ export class DroneView {
   private lastFrameAt = performance.now()
   private lastHudAt = 0
   private aglM: number | null = null
+  /** The last ground height sampled under the drone, and where and when (see GROUND_RESAMPLE_M). */
+  private ground: { lon: number; lat: number; heightM: number; at: number } | null = null
+  private lastGroundSampleAt = -Infinity
   private readonly hudListeners = new Set<(h: HudInfo | null) => void>()
   private readonly targetListeners = new Set<(t: FlyToTarget | null) => void>()
   private target: FlyToTarget | null = null
@@ -144,7 +192,7 @@ export class DroneView {
   private readonly targetPosition = new Cartesian3()
   /** targetPosition is valid for the current frame (computed with the pose). */
   private hasTargetPosition = false
-  /** A planned route, before it's flown (drawn grey). */
+  /** A planned route, before it's flown. */
   private preview: RoutePreview | null = null
   /** The preview's path for the current frame. */
   private previewPath: Cartesian3[] = []
@@ -164,6 +212,7 @@ export class DroneView {
    */
   constructor(viewer: Viewer, source: DroneSource, options: { id?: number; name?: () => string; follow?: boolean } = {}) {
     this.viewer = viewer
+    this.colour = droneColour(options.id)
     this.idPrefix = options.id === undefined ? '' : `d${options.id}:`
     this.follow = options.follow ?? true
     // Mouse: drag rotates around the drone, scroll zooms. No panning away from it.
@@ -195,6 +244,7 @@ export class DroneView {
     this.clearTrail()
     this.aglM = null
     this.groundPosition = undefined
+    this.ground = null
     if (source.latest) this.buffer.push(source.latest, performance.now())
     this.unsubscribeSource = source.subscribe((s) => this.buffer.push(s, performance.now()))
   }
@@ -257,14 +307,14 @@ export class DroneView {
     for (const listener of this.targetListeners) listener(target)
   }
 
-  /** Show a planned route (grey): while planning, and the stops still to come in flight. */
+  /** Show a planned route (dashed, in the drone's colour): while planning, and the stops still to come in flight. */
   setPreview(preview: RoutePreview | null) {
     this.preview = preview
     this.previewPath = []
     this.poseAt = -Infinity
     for (const e of this.previewMarkers) this.viewer.entities.remove(e)
     this.previewMarkers = (preview?.markers ?? []).map((m, i) =>
-      this.viewer.entities.add({ id: this.eid(`drone-route-stop-${i}`), ...markerGraphics(m.lat, m.lon, m.label, PREVIEW_COLOUR) }),
+      this.viewer.entities.add({ id: this.eid(`drone-route-stop-${i}`), ...markerGraphics(m.lat, m.lon, m.label, this.colour) }),
     )
   }
 
@@ -290,7 +340,11 @@ export class DroneView {
     this.cleanups.forEach((fn) => fn())
     if (!this.viewer.isDestroyed()) {
       if (this.follow) this.viewer.camera.lookAtTransform(Matrix4.IDENTITY) // release the camera
-      for (const e of [...this.parts.map((p) => p.entity), ...this.others, ...this.previewMarkers]) this.viewer.entities.remove(e)
+      for (const e of [...this.others, ...this.previewMarkers]) this.viewer.entities.remove(e)
+      for (const p of this.modelPrimitives()) {
+        MODEL_PRIMITIVES.delete(p)
+        this.viewer.scene.primitives.remove(p)
+      }
     }
     this.hudListeners.clear()
     this.targetListeners.clear()
@@ -324,23 +378,24 @@ export class DroneView {
       CesiumMath.toRadians(state.rollDeg),
     )
     const frame = Transforms.headingPitchRollToFixedFrame(this.dronePosition, hpr, Ellipsoid.WGS84, NORTH_WEST_UP)
-    const bodyOrientation = Transforms.headingPitchRollQuaternion(this.dronePosition, hpr, Ellipsoid.WGS84, NORTH_WEST_UP)
     // Propellers spin while armed (not once crashed: the motors are cut), easing up and down.
     const dt = Math.min(0.1, (now - this.rotorAt) / 1000)
     this.rotorAt = now
     const spinning = state.armed && !this.crashSite
     this.rotorSpeed = Math.max(0, Math.min(1, this.rotorSpeed + (spinning ? 1 : -1) * ROTOR_SPIN_UP_PER_S * dt))
     this.rotorAngle = (this.rotorAngle + this.rotorSpeed * ROTOR_SPIN_RAD_S * dt) % (2 * Math.PI)
+    Matrix4.clone(frame, this.body.modelMatrix)
+    Matrix4.clone(frame, this.blur.modelMatrix)
     const spinQ = new Quaternion()
-    const local = new Quaternion()
-    for (const part of this.parts) {
-      Matrix4.multiplyByPoint(frame, Cartesian3.multiplyByScalar(part.offset, VISUAL_SCALE, new Cartesian3()), part.position)
-      if (part.spin) {
-        Quaternion.fromAxisAngle(Cartesian3.UNIT_Z, part.spin.phase + part.spin.direction * this.rotorAngle, spinQ)
-        Quaternion.multiply(part.rotation, spinQ, local)
-        Quaternion.multiply(bodyOrientation, local, part.orientation)
-      } else Quaternion.multiply(bodyOrientation, part.rotation, part.orientation)
+    const turned = new Quaternion()
+    const local = new Matrix4()
+    for (const prop of this.props) {
+      Quaternion.fromAxisAngle(Cartesian3.UNIT_Z, prop.spin.phase + prop.spin.direction * this.rotorAngle, spinQ)
+      Quaternion.multiply(prop.rotation, spinQ, turned)
+      Matrix4.multiplyByMatrix3(prop.local, Matrix3.fromQuaternion(turned), local)
+      Matrix4.multiply(frame, local, prop.primitive.modelMatrix)
     }
+    this.updateBlur()
 
     // Fly-to target, drawn at the drone's height so the line shows the path it will fly.
     // Computed here (not in onFrame) because Cesium reads the line's positions before preRender.
@@ -359,7 +414,7 @@ export class DroneView {
 
     this.updatePose()
     const state = this.current
-    for (const part of this.parts) part.entity.show = this.hasPose
+    for (const p of this.modelPrimitives()) p.show = this.hasPose
     for (const e of this.others) if (e.id !== this.eid('drone-trail')) e.show = this.hasPose
     if (!state) {
       // No data (e.g. PX4 selected but not running): clear the HUD rather than show stale numbers.
@@ -387,7 +442,7 @@ export class DroneView {
 
     if (now - this.lastHudAt >= HUD_INTERVAL_MS) {
       this.lastHudAt = now
-      this.sampleGround(state)
+      this.sampleGround(state, now)
       const info: HudInfo = {
         state,
         aglM: this.aglM,
@@ -433,24 +488,32 @@ export class DroneView {
    * label and route markers, and the search pin), never the ground. Excluding only this
    * drone's own let another drone's trail overhead pass for the ground.
    */
-  private notGround(): Entity[] {
-    return [...this.viewer.entities.values]
+  private notGround(): (Entity | Primitive)[] {
+    return [...this.viewer.entities.values, ...MODEL_PRIMITIVES]
   }
 
-  /** Height of whatever is rendered directly below the drone (Google mesh, terrain or massing). */
-  private sampleGround(state: DroneState) {
+  /** Height above the ground and the altitude line's foot, sampling the ground only when needed. */
+  private sampleGround(state: DroneState, now: number) {
     const scene = this.viewer.scene
-    if (!scene.sampleHeightSupported) return
-    const below = Cartographic.fromDegrees(state.lon, state.lat)
-    const exclude = this.notGround()
-    const ground = scene.sampleHeight(below, exclude)
-    if (ground === undefined) {
+    const g = this.ground
+    const fresh =
+      g !== null && now - g.at < GROUND_MAX_AGE_MS && distanceM(state.lon, state.lat, g.lon, g.lat) < GROUND_RESAMPLE_M
+    const due = this.follow || now - this.lastGroundSampleAt >= GROUND_INTERVAL_OTHER_MS
+    if (!fresh && due && scene.sampleHeightSupported) {
+      this.lastGroundSampleAt = now
+      const heightM = scene.sampleHeight(Cartographic.fromDegrees(state.lon, state.lat), this.notGround())
+      // Before the tiles below have loaded a sample can come back wildly off (tens of km): not kept.
+      const plausible = heightM !== undefined && heightM > GROUND_MIN_M && heightM < GROUND_MAX_M
+      this.ground = plausible ? { lon: state.lon, lat: state.lat, heightM, at: now } : null
+    }
+    const ground = this.ground
+    if (!ground) {
       this.aglM = null
       this.groundPosition = undefined
       return
     }
-    this.aglM = state.altAmslM + TORONTO_GEOID_OFFSET_M - ground
-    this.groundPosition = Cartesian3.fromDegrees(state.lon, state.lat, ground)
+    this.aglM = state.altAmslM + TORONTO_GEOID_OFFSET_M - ground.heightM
+    this.groundPosition = Cartesian3.fromDegrees(state.lon, state.lat, ground.heightM)
   }
 
   // --- scene objects ---------------------------------------------------------
@@ -469,14 +532,18 @@ export class DroneView {
   private buildModel() {
     const s = VISUAL_SCALE
     const css = (c: string, a = 1) => Color.fromCssColorString(c).withAlpha(a)
-    const box = (x: number, y: number, z: number, material: Color) => ({
-      box: { dimensions: new Cartesian3(x * s, y * s, z * s), material },
+    const vertexFormat = PerInstanceColorAppearance.VERTEX_FORMAT
+    const box = (x: number, y: number, z: number, colour: Color) => ({
+      geometry: BoxGeometry.fromDimensions({ dimensions: new Cartesian3(x * s, y * s, z * s), vertexFormat }),
+      colour,
     })
-    const disc = (radius: number, length: number, material: Color | ColorMaterialProperty) => ({
-      cylinder: { length: length * s, topRadius: radius * s, bottomRadius: radius * s, material },
+    const disc = (radius: number, length: number, colour: Color) => ({
+      geometry: new CylinderGeometry({ length: length * s, topRadius: radius * s, bottomRadius: radius * s, slices: 24, vertexFormat }),
+      colour,
     })
-    const ball = (radius: number, material: Color) => ({
-      ellipsoid: { radii: new Cartesian3(radius * s, radius * s, radius * s), material },
+    const ball = (radius: number, colour: Color) => ({
+      geometry: new EllipsoidGeometry({ radii: new Cartesian3(radius * s, radius * s, radius * s), stackPartitions: 8, slicePartitions: 8, vertexFormat }),
+      colour,
     })
     const yaw = (deg: number) => Quaternion.fromAxisAngle(Cartesian3.UNIT_Z, CesiumMath.toRadians(deg))
     const pitch = (deg: number) => Quaternion.fromAxisAngle(Cartesian3.UNIT_Y, CesiumMath.toRadians(deg))
@@ -551,18 +618,17 @@ export class DroneView {
     // Motor pods: a tall housing through the arm's end, the motor bell on top, and below
     // the arm a tail with the LED. Diagonal pairs turn the same way (front-left and
     // back-right clockwise, the others anticlockwise), as on a real quad.
-    const blur = new ColorMaterialProperty(new CallbackProperty(() => css('#3c3f45', 0.25 * this.rotorSpeed), false))
     for (const [name, x, y, led, direction, phase] of motors) {
       this.addPart(`drone-pod-${name}`, at(x, y, 0.025), I, disc(0.021, 0.045, body))
       this.addPart(`drone-bell-${name}`, at(x, y, 0.054), I, disc(0.024, 0.014, metal))
       this.addPart(`drone-tail-${name}`, at(x, y, -0.02), I, disc(0.014, 0.045, black))
       this.addPart(`drone-led-${name}`, at(x, y, -0.044), I, disc(0.012, 0.006, css(led)))
       this.addPart(`drone-hub-${name}`, at(x, y, 0.064), I, disc(0.01, 0.008, black))
-      this.addPart(`drone-prop-${name}`, at(x, y, 0.066), I, box(0.23, 0.022, 0.004, css('#111214', 0.95)), {
+      this.addPart(`drone-prop-${name}`, at(x, y, 0.066), I, box(0.23, 0.022, 0.004, css('#111214')), {
         direction,
         phase: CesiumMath.toRadians(phase),
       })
-      this.addPart(`drone-blur-${name}`, at(x, y, 0.066), I, disc(0.115, 0.002, blur))
+      this.addPart(`drone-blur-${name}`, at(x, y, 0.066), I, disc(0.115, 0.002, BLUR_COLOUR), undefined, true)
     }
 
     // Landing gear: on each side a front and a back leg from the body, splayed outwards,
@@ -576,31 +642,73 @@ export class DroneView {
       rod(`drone-skid-${side}`, [0.1, yFoot, -H + 0.008], [-0.1, yFoot, -H + 0.008], 0.007, black)
       for (const x of [0.1, -0.1]) this.addPart(`drone-foot-${side}-${x}`, at(x, yFoot, -H + 0.008), I, ball(0.011, black))
     }
+    this.buildPrimitives()
+  }
+
+  /** The parts as primitives: the body, each propeller, and the blur discs (see `parts`). */
+  private buildPrimitives() {
+    const localMatrix = (p: Part) =>
+      Matrix4.fromTranslationQuaternionRotationScale(
+        Cartesian3.multiplyByScalar(p.offset, VISUAL_SCALE, new Cartesian3()),
+        p.rotation,
+        new Cartesian3(1, 1, 1),
+      )
+    const instance = (p: Part, modelMatrix: Matrix4) =>
+      new GeometryInstance({
+        id: p.id,
+        geometry: p.geometry,
+        modelMatrix,
+        attributes: { color: ColorGeometryInstanceAttribute.fromColor(p.colour) },
+      })
+    const add = (instances: GeometryInstance[], translucent: boolean) => {
+      const primitive = this.viewer.scene.primitives.add(
+        new Primitive({
+          geometryInstances: instances,
+          appearance: new PerInstanceColorAppearance({ translucent, closed: true }),
+          asynchronous: false,
+          show: false,
+          modelMatrix: Matrix4.clone(Matrix4.IDENTITY),
+        }),
+      ) as Primitive
+      MODEL_PRIMITIVES.add(primitive)
+      return primitive
+    }
+    this.body = add(this.parts.filter((p) => !p.spin && !p.blur).map((p) => instance(p, localMatrix(p))), false)
+    this.blur = add(this.parts.filter((p) => p.blur).map((p) => instance(p, localMatrix(p))), true)
+    for (const p of this.parts.filter((q) => q.spin)) {
+      this.props.push({
+        primitive: add([instance(p, Matrix4.clone(Matrix4.IDENTITY))], false),
+        local: Matrix4.fromTranslation(Cartesian3.multiplyByScalar(p.offset, VISUAL_SCALE, new Cartesian3())),
+        rotation: p.rotation,
+        spin: p.spin!,
+      })
+    }
+  }
+
+  private modelPrimitives(): Primitive[] {
+    return [this.body, this.blur, ...this.props.map((p) => p.primitive)]
+  }
+
+  /** Propeller blur: as see-through as the rotors are slow (invisible when stopped). */
+  private updateBlur() {
+    const alpha = Math.round(25 * this.rotorSpeed) / 100
+    if (alpha === this.blurAlpha || !this.blur.ready) return
+    this.blurAlpha = alpha
+    const value = ColorGeometryInstanceAttribute.toValue(BLUR_COLOUR.withAlpha(alpha))
+    for (const p of this.parts) {
+      if (p.blur) this.blur.getGeometryInstanceAttributes(p.id).color = value
+    }
   }
 
   private addPart(
     id: string,
     offset: Cartesian3,
     rotation: Quaternion,
-    graphics: Pick<Entity.ConstructorOptions, 'box' | 'cylinder' | 'ellipsoid'>,
+    shape: { geometry: PartGeometry; colour: Color },
     spin?: Part['spin'],
+    blur = false,
   ) {
-    const part: Part = {
-      entity: undefined as unknown as Entity,
-      offset,
-      rotation,
-      spin,
-      position: new Cartesian3(),
-      orientation: new Quaternion(),
-    }
-    part.entity = this.viewer.entities.add({
-      id: this.eid(id),
-      name: 'Drone',
-      position: new CallbackPositionProperty(() => this.poseFor() && part.position, false),
-      orientation: new CallbackProperty(() => this.poseFor() && part.orientation, false),
-      ...graphics,
-    })
-    this.parts.push(part)
+    this.parts.push({ id: this.eid(id), ...shape, offset, rotation, spin, blur })
   }
 
   /** For entity callbacks: true once this frame's pose exists (undefined position hides the entity). */
@@ -618,7 +726,7 @@ export class DroneView {
         polyline: {
           positions: new CallbackProperty(() => this.trail, false),
           width: 3,
-          material: Color.fromCssColorString('#ffd166').withAlpha(0.85),
+          material: Color.fromCssColorString(this.colour).withAlpha(0.85),
         },
       }),
     )
@@ -644,14 +752,14 @@ export class DroneView {
       () => (this.hasTargetPosition ? [this.dronePosition, this.targetPosition] : []),
       'Fly to',
     )
-    // A planned route: grey markers (see setPreview) and a dashed line along the path it will fly.
+    // A planned route: markers in the drone's colour (see setPreview) and a dashed line along the path it will fly.
     this.others.push(
       entities.add({
         id: this.eid('drone-route-preview-line'),
         polyline: {
           positions: new CallbackProperty(() => (this.poseFor() ? this.previewPath : []), false),
           width: 2,
-          material: new PolylineDashMaterialProperty({ color: Color.fromCssColorString(PREVIEW_COLOUR), dashLength: 16 }),
+          material: new PolylineDashMaterialProperty({ color: Color.fromCssColorString(this.colour), dashLength: 16 }),
         },
       }),
     )
@@ -662,7 +770,7 @@ export class DroneView {
         position: new CallbackPositionProperty(() => this.poseFor() && this.dronePosition, false),
         point: {
           pixelSize: 9,
-          color: Color.fromCssColorString('#e63946'),
+          color: Color.fromCssColorString(this.colour),
           outlineColor: Color.WHITE,
           outlineWidth: 2,
           disableDepthTestDistance: Number.POSITIVE_INFINITY,
