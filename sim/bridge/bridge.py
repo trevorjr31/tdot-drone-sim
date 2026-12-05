@@ -2,7 +2,18 @@
 PX4 ⇄ browser bridge.
 
 Browsers can't speak MAVLink over UDP, so this service connects to PX4 with
-MAVSDK and exposes a WebSocket the React app talks to:
+MAVSDK and exposes a WebSocket the React app talks to.
+
+Logging in comes first (see "Login" below): until then the bridge sends nothing else and
+accepts nothing else.
+
+  client → server  {"type": "login", "username": str, "password": str}
+                   {"type": "resume", "token": str}    (log back in with a saved session)
+                   {"type": "logout"}                  (ends the session, closes the socket)
+  server → client  {"type": "auth", "ok": true, "user": {"name", "role", "expiresAt"}, "token"?: str}  (token: on login)
+                   {"type": "auth", "ok": false, "error": str}
+
+Once logged in:
 
   server → client  {"type": "status", "px4Connected": bool, "px4Version": str|null, "geofence": {...},
                     "returnAltM": number|null, "config": {...SimConfig}, "ai": bool,
@@ -77,6 +88,15 @@ command, keyboard flying, or PX4 itself, e.g. a low-battery Return, took over). 
 route is loaded PX4's Return follows it backwards (RTL_TYPE 2), its legs being clear of the
 buildings; the return path replaces it once the route is over, and landing clears it.
 
+Login: accounts are in the bridge's SQLite file (store.py), managed with users.py in the
+container. A login checks the password and returns a session token, which the app saves
+and sends back ("resume") to stay logged in. A connection has AUTH_TIMEOUT_S to log in;
+repeated wrong passwords for a name lock it for a while (LOGIN_LOCK_*). Roles: a "viewer"
+gets the status and drone state but every command and keyboard message is refused; a
+"pilot" can fly. Every SESSION_CHECK_S the bridge checks each connection's session is still
+there (users.py remove / passwd / logout end it: the socket closes with AUTH_CLOSE_CODE) and
+picks up role changes.
+
 Routes in words: "composeRoute" asks Claude to turn the pilot's text into a step list
 (compose.py); the app looks up the places and builds the route. It works without PX4,
 and only when the bridge has an ANTHROPIC_API_KEY (the status's "ai" says whether).
@@ -107,8 +127,16 @@ from websockets.exceptions import ConnectionClosed
 
 import compose
 import route
+import store
 
 MAVLINK_URL = os.environ.get("MAVLINK_URL", "udpin://0.0.0.0:14540")
+# Login (see "Login" in the docstring).
+AUTH_TIMEOUT_S = 60.0
+AUTH_FAIL_DELAY_S = 1.0
+LOGIN_LOCK_FAILS = 5
+LOGIN_LOCK_S = 300.0
+SESSION_CHECK_S = 5.0
+AUTH_CLOSE_CODE = 4001  # closed because the session ended: log in again, don't just reconnect
 WS_HOST = os.environ.get("WS_HOST", "0.0.0.0")
 WS_PORT = int(os.environ.get("WS_PORT", "8765"))
 RATE_HZ = float(os.environ.get("STATE_RATE_HZ", "20"))
@@ -293,7 +321,12 @@ class Bridge:
         self.drone = System()
         self.px4_connected = False
         self.px4_version: str | None = None
+        # Logged-in connections, and who each is logged in as (with the token to recheck).
         self.clients: set[ServerConnection] = set()
+        self.sessions: dict[ServerConnection, dict] = {}
+        self.store = store.Store()
+        # Wrong passwords per user name: (count, time of the last one).
+        self.login_fails: dict[str, tuple[int, float]] = {}
         self.have_position = False
         self.last_telemetry = 0.0
         # Keyboard flying (offboard velocity control).
@@ -938,9 +971,88 @@ class Bridge:
     def broadcast_status(self) -> None:
         broadcast(self.clients, self.status_message())
 
+    def can_fly(self, ws: ServerConnection) -> bool:
+        return self.sessions.get(ws, {}).get("user", {}).get("role") == "pilot"
+
+    def pilots_connected(self) -> bool:
+        return any(self.can_fly(ws) for ws in self.clients)
+
+    async def login(self, msg: dict) -> tuple[dict, str | None]:
+        """Checks a login or resume message: (auth reply, token). Raises ValueError to refuse."""
+        if msg.get("type") == "resume":
+            user = self.store.session_user(msg.get("token"), extend=True)
+            if not user:
+                raise ValueError("Your login has expired: log in again")
+            return {"type": "auth", "ok": True, "user": user}, msg["token"]
+        name = str(msg.get("username") or "").strip().lower()
+        password = msg.get("password")
+        if not name or not isinstance(password, str) or not password:
+            raise ValueError("Enter your user name and password")
+        fails, last = self.login_fails.get(name, (0, 0.0))
+        if fails >= LOGIN_LOCK_FAILS and time.monotonic() - last < LOGIN_LOCK_S:
+            raise ValueError(f"Too many wrong passwords: try again in {LOGIN_LOCK_S / 60:.0f} minutes")
+        ok = await asyncio.to_thread(store.check_password, password[: store.MAX_PASSWORD_LEN], self.store.password_hash(name))
+        if not ok:
+            self.login_fails[name] = (1 if fails >= LOGIN_LOCK_FAILS else fails + 1, time.monotonic())
+            log.info("Login refused for %r", name)
+            raise ValueError("Wrong user name or password")
+        self.login_fails.pop(name, None)
+        token, user = self.store.start_session(name)
+        log.info("Login: %s (%s)", user["name"], user["role"])
+        return {"type": "auth", "ok": True, "user": user, "token": token}, token
+
+    async def authenticate(self, ws: ServerConnection) -> bool:
+        """Waits for a good login or resume; False if the connection closed or ran out of time."""
+        try:
+            async with asyncio.timeout(AUTH_TIMEOUT_S):
+                async for raw in ws:
+                    try:
+                        msg = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
+                    if msg.get("type") in ("login", "resume"):
+                        try:
+                            reply, token = await self.login(msg)
+                        except ValueError as e:
+                            await asyncio.sleep(AUTH_FAIL_DELAY_S)  # slows guessing
+                            await ws.send(json.dumps({"type": "auth", "ok": False, "error": str(e)}))
+                            continue
+                        self.sessions[ws] = {"user": reply["user"], "token": token}
+                        await ws.send(json.dumps(reply))
+                        return True
+                    if msg.get("type") == "command":
+                        await ws.send(json.dumps({"type": "ack", "id": msg.get("id"), "ok": False, "error": "Log in first"}))
+        except TimeoutError:
+            await ws.close(AUTH_CLOSE_CODE, "Log in first")
+        except ConnectionClosed:
+            pass
+        return False
+
+    async def watch_sessions(self) -> None:
+        """Signs out connections whose session ended (users.py) and picks up role changes."""
+        while True:
+            await asyncio.sleep(SESSION_CHECK_S)
+            for ws, sess in list(self.sessions.items()):
+                user = self.store.session_user(sess["token"])
+                if user is None:
+                    log.info("Session ended for %s: signing them out", sess["user"]["name"])
+                    asyncio.create_task(ws.close(AUTH_CLOSE_CODE, "Signed out"))
+                elif user["role"] != sess["user"]["role"]:
+                    log.info("%s is now a %s", user["name"], user["role"])
+                    sess["user"] = user
+                    if user["role"] != "pilot" and self.offboard_active and sess.get("flying"):
+                        self.velocity = (0.0, 0.0, 0.0, 0.0)  # stop their keyboard flying: hovers
+                    await self.safe_send(ws, json.dumps({"type": "auth", "ok": True, "user": user}))
+
     async def handle_client(self, ws: ServerConnection) -> None:
+        if not await self.authenticate(ws):
+            self.sessions.pop(ws, None)
+            return
         self.clients.add(ws)
-        log.info("Client connected (%d total)", len(self.clients))
+        user = self.sessions[ws]["user"]
+        log.info("Client connected: %s (%d total)", user["name"], len(self.clients))
         try:
             await ws.send(self.status_message())
             async for raw in ws:
@@ -948,23 +1060,35 @@ class Bridge:
                     msg = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(msg, dict):
+                    continue
                 if msg.get("type") == "command":
                     asyncio.create_task(self.handle_command(ws, msg))
                 elif msg.get("type") == "velocity":
-                    self.on_velocity(ws, msg)
+                    if self.can_fly(ws):
+                        self.sessions[ws]["flying"] = True
+                        self.on_velocity(ws, msg)
+                elif msg.get("type") == "logout":
+                    self.store.end_session(self.sessions[ws]["token"])
+                    log.info("Logout: %s", user["name"])
+                    await ws.close(AUTH_CLOSE_CODE, "Logged out")
+                    break
         except ConnectionClosed:
             pass
         finally:
             self.clients.discard(ws)
-            log.info("Client disconnected (%d left)", len(self.clients))
-            if not self.clients and self.px4_connected and self.return_path_points:
+            self.sessions.pop(ws, None)
+            log.info("Client disconnected: %s (%d left)", user["name"], len(self.clients))
+            if not self.pilots_connected() and self.px4_connected and self.return_path_points:
                 # Nobody to keep the path up to date as the drone moves: back to the straight line.
                 asyncio.create_task(self.clear_return_path())
 
     async def handle_command(self, ws: ServerConnection, msg: dict) -> None:
         action = str(msg.get("action", ""))
         reply = {"type": "ack", "id": msg.get("id"), "ok": True, "error": None}
-        if action == "config":
+        if not self.can_fly(ws):
+            reply.update(ok=False, error="You're logged in as a viewer: you can watch, not fly")
+        elif action == "config":
             # A setting, not a flight command: works without PX4, leaves keyboard flying alone.
             try:
                 await self.update_config(msg.get("config"))
@@ -1008,8 +1132,11 @@ class Bridge:
 async def main() -> None:
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
     bridge = Bridge()
+    if bridge.store.user_count() == 0:
+        log.warning("No users yet, so nobody can log in. Add one: docker compose exec bridge python users.py add NAME")
     async with serve(bridge.handle_client, WS_HOST, WS_PORT):
         log.info("WebSocket listening on ws://%s:%d", WS_HOST, WS_PORT)
+        asyncio.create_task(bridge.watch_sessions())
         await bridge.run_px4()
         await bridge.broadcast_state()
 

@@ -7,6 +7,11 @@ import type { DroneSource, DroneState } from './types'
 /**
  * Live drone state from PX4 via the bridge (sim/bridge/bridge.py), over a WebSocket.
  * Reconnects with backoff, so it copes with the bridge or PX4 starting later.
+ *
+ * The bridge wants a login first. A successful login gives a session token, kept in this
+ * browser (SESSION_KEY) and sent again on every (re)connect, so the user logs in once. It
+ * is only a session token: the password is never stored, and the token stops working when
+ * it expires, on Log out, or when the user is removed or given a new password (users.py).
  */
 
 export type BridgeStatus =
@@ -15,6 +20,8 @@ export type BridgeStatus =
   | 'connecting'
   /** Can't reach the bridge (is `docker compose up` running?). */
   | 'bridge-offline'
+  /** The bridge is up and wants a login (no saved session, or it ran out). */
+  | 'login-needed'
   /** Bridge is up but hasn't found PX4 yet. */
   | 'px4-offline'
   | 'connected'
@@ -72,6 +79,17 @@ function parseBridgeRoute(r: unknown): BridgeRoute | null {
     : null
 }
 
+/** Who the app is logged in to the bridge as. A viewer can watch but not fly. */
+export type BridgeUser = { name: string; role: 'viewer' | 'pilot'; expiresAt: number }
+
+function parseBridgeUser(u: unknown): BridgeUser | null {
+  if (!u || typeof u !== 'object') return null
+  const o = u as Record<string, unknown>
+  return typeof o.name === 'string' && (o.role === 'viewer' || o.role === 'pilot') && typeof o.expiresAt === 'number'
+    ? (o as BridgeUser)
+    : null
+}
+
 export type GeofenceStatus = {
   source: string | null
   points: number
@@ -96,7 +114,12 @@ type ServerMessage =
   | { type: 'state'; state: DroneState }
   | { type: 'ack'; id: string; ok: boolean; error: string | null; plan?: unknown }
   | { type: 'notice'; level: string; message: string }
+  | { type: 'auth'; ok: boolean; user?: unknown; token?: string; error?: string }
 
+/** Where the session token is kept (localStorage). */
+export const SESSION_KEY = 'tdot.session'
+/** The bridge closes with this when the session ends (log out, or ended with users.py). */
+const AUTH_CLOSE_CODE = 4001
 const RECONNECT_DELAYS_MS = [500, 1000, 2000, 5000]
 const COMMAND_TIMEOUT_MS = 30_000
 /** Claude usually answers in 5–20 s; the bridge gives up after a minute (plus one retry). */
@@ -121,6 +144,7 @@ export function parseServerMessage(raw: string): ServerMessage | null {
   if (m.type === 'ack' && typeof m.id === 'string' && typeof m.ok === 'boolean') return m as ServerMessage
   if (m.type === 'state' && isDroneState(m.state)) return m as ServerMessage
   if (m.type === 'notice' && typeof m.message === 'string') return m as ServerMessage
+  if (m.type === 'auth' && typeof m.ok === 'boolean') return m as ServerMessage
   return null
 }
 
@@ -151,6 +175,12 @@ export class Px4BridgeSource implements DroneSource {
   private _config: SimConfig | null = null
   private _ai = false
   private _route: BridgeRoute | null = null
+  private _user: BridgeUser | null = null
+  private readonly userListeners = new Set<(u: BridgeUser | null) => void>()
+  /** A login form submission waiting for the bridge's answer. */
+  private loginWait: { resolve: () => void; reject: (e: Error) => void } | null = null
+  /** The saved session was sent and not answered yet. */
+  private resuming = false
   private readonly routeListeners = new Set<(r: BridgeRoute | null) => void>()
   private readonly configListeners = new Set<(c: SimConfig | null) => void>()
   private readonly listeners = new Set<(s: DroneState) => void>()
@@ -190,6 +220,34 @@ export class Px4BridgeSource implements DroneSource {
   /** The bridge can plan routes described in words (it has an Anthropic API key). */
   get ai() {
     return this._ai
+  }
+
+  /** Who the app is logged in as (null until logged in). */
+  get user() {
+    return this._user
+  }
+
+  onUser(listener: (u: BridgeUser | null) => void) {
+    this.userListeners.add(listener)
+    return () => void this.userListeners.delete(listener)
+  }
+
+  /** Logs in; rejects with the bridge's reason (wrong password, locked, …). */
+  login(username: string, password: string): Promise<void> {
+    const ws = this.ws
+    if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error('Not connected to the bridge'))
+    this.loginWait?.reject(new Error('Cancelled'))
+    return new Promise((resolve, reject) => {
+      this.loginWait = { resolve, reject }
+      ws.send(JSON.stringify({ type: 'login', username, password }))
+    })
+  }
+
+  /** Ends the session on the bridge and forgets it here; the bridge then wants a login again. */
+  logout() {
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: 'logout' }))
+    saveToken(null)
+    this.setUser(null)
   }
 
   /** The route PX4 is flying (or last flew) as a mission, or null. */
@@ -299,13 +357,29 @@ export class Px4BridgeSource implements DroneSource {
     this.ws = ws
     ws.onopen = () => {
       this.attempt = 0
-      this.setStatus('px4-offline') // until the bridge says PX4 is there
+      const token = loadToken()
+      if (token) {
+        // Stay 'connecting' until the bridge answers: no login form flashing up.
+        this.resuming = true
+        ws.send(JSON.stringify({ type: 'resume', token }))
+      } else this.setStatus('login-needed')
     }
     ws.onmessage = (event) => this.onMessage(String(event.data))
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       if (this.ws !== ws) return
+      if (event.code === AUTH_CLOSE_CODE && this.wanted) {
+        // Logged out, or the session was ended on the bridge: reconnect now (to the login form).
+        this.ws = null
+        this.resuming = false
+        this.failPending('Logged out')
+        this.open()
+        return
+      }
       this.ws = null
+      this.resuming = false
       this.failPending('Connection to the bridge was lost')
+      this.loginWait?.reject(new Error('Connection to the bridge was lost'))
+      this.loginWait = null
       this.scheduleReconnect()
     }
     ws.onerror = () => ws.close()
@@ -321,6 +395,28 @@ export class Px4BridgeSource implements DroneSource {
   private onMessage(raw: string) {
     const msg = parseServerMessage(raw)
     if (!msg) return
+    if (msg.type === 'auth') {
+      const user = msg.ok ? parseBridgeUser(msg.user) : null
+      if (user) {
+        if (msg.token) saveToken(msg.token)
+        this.resuming = false
+        this.setUser(user)
+        this.loginWait?.resolve()
+        this.loginWait = null
+        if (this._status === 'login-needed' || this._status === 'connecting') this.setStatus('px4-offline') // until the status says
+      } else if (this.resuming) {
+        // The saved session ran out (or was ended): ask for a login.
+        this.resuming = false
+        saveToken(null)
+        this.setUser(null)
+        this.setStatus('login-needed')
+      } else {
+        this.loginWait?.reject(new Error(msg.error ?? 'Login refused'))
+        this.loginWait = null
+      }
+      return
+    }
+    if (!this._user) return // nothing else comes before a login; ignore anything that does
     if (msg.type === 'status') {
       this._px4Version = msg.px4Version
       this._geofence = msg.geofence ?? null
@@ -362,9 +458,32 @@ export class Px4BridgeSource implements DroneSource {
     this.pending.clear()
   }
 
+  private setUser(user: BridgeUser | null) {
+    if (JSON.stringify(user) === JSON.stringify(this._user)) return
+    this._user = user
+    for (const listener of this.userListeners) listener(user)
+  }
+
   private setStatus(status: BridgeStatus) {
     if (status === this._status) return
     this._status = status
     for (const listener of this.statusListeners) listener(status)
+  }
+}
+
+function loadToken(): string | null {
+  try {
+    return localStorage.getItem(SESSION_KEY)
+  } catch {
+    return null
+  }
+}
+
+function saveToken(token: string | null) {
+  try {
+    if (token) localStorage.setItem(SESSION_KEY, token)
+    else localStorage.removeItem(SESSION_KEY)
+  } catch {
+    // blocked storage: the login lasts until the page is closed
   }
 }

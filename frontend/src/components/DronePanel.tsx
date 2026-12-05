@@ -25,6 +25,8 @@ type Props = {
   /** PX4 via the bridge. */
   px4: {
     status: BridgeStatus
+    /** Logged in as a viewer: watch only, no controls. */
+    viewer: boolean
     version: string | null
     url: string
     geofence: GeofenceStatus | null
@@ -104,6 +106,7 @@ const STATUS_TEXT: Record<BridgeStatus, string> = {
   idle: 'Not connected',
   connecting: 'Connecting to bridge…',
   'bridge-offline': 'Bridge not running',
+  'login-needed': 'Log in to connect',
   'px4-offline': 'Bridge up, waiting for PX4…',
   connected: 'Connected',
 }
@@ -120,7 +123,8 @@ export function DronePanel(props: Props) {
   const flying = props.armed || props.inAir || p.busy === 'takeoff'
 
   let body
-  if (props.crashed) body = <CrashBox resetting={p.busy === 'reset'} error={p.error} onReset={props.onReset} />
+  if (p.viewer) body = <ViewerNote flying={flying} />
+  else if (props.crashed) body = <CrashBox resetting={p.busy === 'reset'} error={p.error} onReset={props.onReset} />
   // Free fly / autopilot chosen: stay on that screen from the moment take-off is sent,
   // not only once telemetry reports the drone armed (that lags PX4's answer by a second or two).
   else if (p.autopilot) body = <Autopilot {...p} />
@@ -187,6 +191,15 @@ function Status(p: Props['px4'] & { ready: boolean }) {
         </div>
       )}
     </>
+  )
+}
+
+/** Logged in as a viewer: the drone shows on the map, but there are no controls. */
+function ViewerNote({ flying }: { flying: boolean }) {
+  return (
+    <div className="drone-panel__hint">
+      {flying ? 'The drone is flying. ' : ''}You're logged in as a viewer: you can watch the drone, but not fly it.
+    </div>
   )
 }
 

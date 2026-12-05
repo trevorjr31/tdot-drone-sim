@@ -15,6 +15,8 @@ type Props = {
   onSave: (changes: Partial<SimConfig>) => Promise<void>
   /** The bridge is reachable (it saves settings even while PX4 is away). */
   canSave: boolean
+  /** Why it can't save, when canSave is false (default: the bridge isn't running). */
+  lockedReason?: string
 }
 
 const GROUPS: { title: string; keys: (typeof NUMBER_FIELDS)[number]['key'][] }[] = [
@@ -28,7 +30,7 @@ const GROUPS: { title: string; keys: (typeof NUMBER_FIELDS)[number]['key'][] }[]
  * draft until Apply; the bridge then saves them and sets PX4's parameters, live (even
  * mid-flight) and after restarts. Remounted (key) whenever the bridge reports new values.
  */
-export function SimSettings({ config, onSave, canSave }: Props) {
+export function SimSettings({ config, onSave, canSave, lockedReason }: Props) {
   const [draft, setDraft] = useState<SimConfig>(config)
   const [state, setState] = useState<{ saving: boolean; error: string | null }>({ saving: false, error: null })
   const changes = Object.fromEntries(
@@ -116,7 +118,7 @@ export function SimSettings({ config, onSave, canSave }: Props) {
 
       {problem && <div className="sim-settings__msg is-bad">{problem}</div>}
       {state.error && <div className="sim-settings__msg is-bad">Not saved: {state.error}</div>}
-      {!canSave && <div className="sim-settings__msg">Start the bridge to change these.</div>}
+      {!canSave && <div className="sim-settings__msg">{lockedReason ?? 'Start the bridge to change these.'}</div>}
       <div className="sim-settings__buttons">
         <button type="button" className="btn" disabled={isDefault || state.saving} onClick={() => setDraft(DEFAULT_SIM_CONFIG)}>
           Defaults

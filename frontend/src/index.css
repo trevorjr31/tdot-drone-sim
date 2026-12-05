@@ -1223,3 +1223,93 @@ body,
   margin: 4px 0 0;
   padding-left: 18px;
 }
+
+/* --- Login --------------------------------------------------------------- */
+
+.login {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  background: rgba(8, 10, 14, 0.55);
+  backdrop-filter: blur(3px);
+}
+
+.login__card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 300px;
+  max-width: calc(100vw - 32px);
+  padding: 20px;
+  border: 1px solid var(--panel-border);
+  border-radius: 10px;
+  background: var(--panel-bg);
+  color: var(--panel-text);
+  font: 13px system-ui, sans-serif;
+}
+
+.login__title {
+  margin: 0;
+  font-size: 17px;
+}
+
+.login__intro,
+.login__note {
+  margin: 0;
+  color: var(--panel-muted);
+}
+
+.login__note {
+  font-size: 11px;
+}
+
+.login__field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.login__field input {
+  padding: 7px 8px;
+  border: 1px solid var(--panel-border);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--panel-text);
+  font: inherit;
+}
+
+.login__field input:focus {
+  outline: 2px solid rgba(255, 209, 102, 0.5);
+  outline-offset: 0;
+}
+
+.login__error {
+  color: #ff8a80;
+}
+
+.login__submit {
+  flex: none;
+  padding: 8px;
+}
+
+.account {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--panel-text);
+  font-size: 12px;
+}
+
+.account__who {
+  flex: 1;
+}
+
+.account__role {
+  color: var(--panel-muted);
+}
+
+.account .btn {
+  flex: none;
+}

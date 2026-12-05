@@ -77,7 +77,10 @@ and the City's 158 neighbourhoods:
 
 The drone is PX4, via the bridge: start them with `docker compose up -d` at the repo root
 (see the top-level README). The app connects on start and keeps retrying, so the bridge
-can start before or after it; the **Drone** panel shows the connection status. Override
+can start before or after it; the **Drone** panel shows the connection status. Once
+connected it asks you to **log in** (accounts are added on the bridge, see the main README's
+"Login") and remembers the session in the browser; **Log out** is in Settings → Account. A
+*viewer* sees everything but gets no controls. Override
 the address with `VITE_BRIDGE_URL`. Telemetry arrives as a
 [`DroneState`](src/drone/types.ts).
 

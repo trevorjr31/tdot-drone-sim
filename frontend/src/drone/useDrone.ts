@@ -4,7 +4,7 @@ import type { DroneView, FlyToTarget, HudInfo, RoutePreview } from './droneView'
 import { BatteryEstimator, batteryThresholds, type BatteryInfo } from './battery'
 import { DEFAULT_SIM_CONFIG, RETURN_MIN_ALT_M, returnMaxAltM, type SimConfig } from './simConfig'
 import { KeyboardFlight } from './keyboardFlight'
-import { Px4BridgeSource, type BridgeRoute, type BridgeStatus, type Px4Command, type Px4CommandParams } from './px4Bridge'
+import { Px4BridgeSource, type BridgeRoute, type BridgeStatus, type BridgeUser, type Px4Command, type Px4CommandParams } from './px4Bridge'
 import type { CrashSite } from './crash'
 import { useCollisions } from './useCollisions'
 import { loadMassingIndex, loadMassingTile, loadPlaces } from '../data/torontoData'
@@ -209,6 +209,10 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
   const [hud, setHud] = useState<HudInfo | null>(null)
   const [trailVisible, setTrailVisible] = useState(true)
   const [px4Status, setPx4Status] = useState<BridgeStatus>(px4.status)
+  /** Who's logged in to the bridge; only a pilot flies (a viewer just watches). */
+  const [user, setUser] = useState<BridgeUser | null>(px4.user)
+  useEffect(() => px4.onUser(setUser), [px4])
+  const isPilot = user?.role === 'pilot'
   const [px4Busy, setPx4Busy] = useState<Px4Command | null>(null)
   const [px4Error, setPx4Error] = useState<string | null>(null)
   const [keysActive, setKeysActive] = useState(false)
@@ -394,7 +398,7 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
   /** The return path last sent to PX4: from where, and its points (to skip unchanged ones). */
   const returnPathSent = useRef<{ lat: number; lon: number; sig: string } | null>(null)
   const returnKey =
-    px4Status === 'connected' && hud && !crashed && !RETURN_BUSY_MODES.has(hud.state.flightMode)
+    px4Status === 'connected' && isPilot && hud && !crashed && !RETURN_BUSY_MODES.has(hud.state.flightMode)
       ? `${hud.state.lat.toFixed(4)},${hud.state.lon.toFixed(4)}|${hud.state.home.lat.toFixed(5)},${hud.state.home.lon.toFixed(5)}`
       : null
   /** Sends PX4 a path home round tall buildings, or clears it (on the ground, or no way round). */
@@ -689,7 +693,7 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
     }
   }, [px4])
   // No keyboard while the autopilot flies a planned route (until "Take over controls").
-  const canFly = px4Status === 'connected' && !crashed && !autopilot && (hud?.state.inAir ?? false)
+  const canFly = px4Status === 'connected' && isPilot && !crashed && !autopilot && (hud?.state.inAir ?? false)
   useEffect(() => keyboardRef.current?.setEnabled(canFly), [canFly])
   useEffect(() => keyboardRef.current?.setHorizontalSpeed(simConfig.keyboardMs), [simConfig.keyboardMs])
 
@@ -866,6 +870,7 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
       onReset: () => void resetAfterCrash(),
       px4: {
         status: px4Status,
+        viewer: !!user && !isPilot,
         version: px4.px4Version,
         url: px4.url,
         busy: px4Busy,
@@ -916,6 +921,13 @@ export function useDrone({ pickLocation, searchPlace }: Options = {}) {
       inAir: hud?.state.inAir ?? false,
       armed: hud?.state.armed ?? false,
       relAltM: hud?.state.relAltM ?? null,
+    },
+    /** Logging in to the bridge (the login screen and Settings → Account). */
+    auth: {
+      status: px4Status,
+      user,
+      login: (name: string, password: string) => px4.login(name, password),
+      logout: () => px4.logout(),
     },
     trailVisible,
     /** Return home's building-aware height (for Settings). */

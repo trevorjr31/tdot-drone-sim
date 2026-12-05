@@ -43,12 +43,49 @@ docker compose logs -f       # PX4 and bridge output
 docker compose down          # stop
 ```
 
-Then open the app: the **Drone** panel's status turns green once it's connected, and
+The first time, add yourself as a user (it asks for a password; see [Login](#login)):
+
+```bash
+docker compose exec bridge python users.py add YOUR_NAME
+```
+
+Then open the app and log in: the **Drone** panel's status turns green once it's connected, and
 **Take off / Hold / Return / Land** command PX4 while the 3D view and HUD follow its
 telemetry. (The app needs PX4 and the bridge running; there's no offline demo.) The bridge listens on `ws://localhost:8765` (localhost only).
 
 Home position is set with `PX4_HOME_LAT` / `PX4_HOME_LON` / `PX4_HOME_ALT` (metres
 above sea level) in [docker-compose.yml](docker-compose.yml).
+
+### Login
+
+The app asks for a user name and password before it shows or flies anything. Accounts live
+in the bridge's SQLite file (`/config/tdot.db` in the `bridge-config` volume, next to the sim
+settings; [sim/bridge/store.py](sim/bridge/store.py)) and are managed from the command line,
+inside the bridge container. There's no sign-up in the app.
+
+```bash
+docker compose exec bridge python users.py add NAME [--role pilot|viewer]   # asks for the password twice
+docker compose exec bridge python users.py list
+docker compose exec bridge python users.py passwd NAME                       # also signs them out
+docker compose exec bridge python users.py role NAME viewer
+docker compose exec bridge python users.py logout NAME                       # ends their sessions
+docker compose exec bridge python users.py remove NAME
+```
+
+- **Roles:** a *pilot* flies and changes the sim settings. A *viewer* sees the drone, the
+  map and the settings, but the bridge refuses their commands and keyboard input (the
+  panel says so instead of showing controls).
+- **Passwords** are stored as salted scrypt hashes, at least 8 characters. After 5 wrong
+  passwords for a name, it's locked for 5 minutes.
+- **Sessions:** logging in returns a session token, which the app keeps in the browser
+  (`localStorage`) and sends again when it reconnects, so you stay logged in for 30 days
+  (each return extends it; set `SESSION_DAYS` on the bridge to change that). Only the
+  token's hash is stored. **Log out** is in Settings → Account. Removing a user, a new
+  password or `users.py logout` signs them out of open apps within 5 seconds, and a role
+  change applies straight away.
+- **Not done yet for hosting:** the bridge still speaks plain `ws://` on localhost. Put it
+  behind HTTPS/WSS (a reverse proxy) before exposing it, or passwords would cross the
+  network in the clear.
 
 ### Crash and reset
 
@@ -207,16 +244,18 @@ Each request costs roughly 1–3 cents (Opus 5.5 at $4 / $20 per million tokens 
 The bridge's unit tests for it use a fake client, no key needed:
 
 ```bash
-docker run --rm --entrypoint python tdot/px4-bridge:dev -m unittest compose_test route_test -v
+docker run --rm --entrypoint python tdot/px4-bridge:dev -m unittest compose_test route_test store_test -v
 ```
 
-(`route_test` checks the route points the bridge accepts for missions.)
+(`route_test` checks the route points the bridge accepts for missions; `store_test` the
+user accounts, password checks and sessions, and the `users.py` command.)
 
 ### Smoke tests
 
 Both check home is in Toronto, take off to 20 m and land. `flight_test.py` talks to PX4
 directly over MAVLink; `bridge_test.py` goes through the bridge's WebSocket exactly as the
-browser does: it checks the geofence is loaded and the 20 Hz state rate, flies a route as
+browser does: it logs in (a command before logging in and a wrong password are refused, a
+viewer can't fly, the session token logs back in), checks the geofence is loaded and the 20 Hz state rate, flies a route as
 a mission (take off, a stop, a hover, a pause and resume, a turning point, then land at the
 right spot; a route from the ground without a take-off is refused), flies forward
 with keyboard-style velocity messages, checks the hover and hand-back to Hold, flies to a
@@ -226,6 +265,13 @@ asks for a route in words (refused without an API key; with one, checks Claude p
 climbs into the 120 m ceiling and checks PX4 switches to Return, then crashes (motors cut:
 it must fall and disarm) and resets (back at home, geofence re-uploaded, return height back
 to the safe default):
+
+`bridge_test.py` logs in as two test users; add them once:
+
+```bash
+printf 'e2e-password\n' | docker compose exec -T bridge python users.py add e2e-pilot --password-stdin
+printf 'e2e-password\n' | docker compose exec -T bridge python users.py add e2e-viewer --role viewer --password-stdin
+```
 
 ```bash
 docker run --rm --network container:tdot-px4 -v "$PWD/sim/tools:/tools:ro" \
@@ -252,6 +298,9 @@ WebSocket protocol (see [sim/bridge/bridge.py](sim/bridge/bridge.py)):
 
 | Direction | Message |
 |---|---|
+| app → bridge | First: `{"type":"login","username":"…","password":"…"}`, or `{"type":"resume","token":"…"}` with a saved session. Nothing else is sent or accepted until one succeeds (60 s, then it closes) |
+| bridge → app | `{"type":"auth","ok":true,"user":{"name","role":"pilot"\|"viewer","expiresAt"},"token"?:"…"}` (`token` on login), or `{"type":"auth","ok":false,"error":"…"}`. Sent again if the role changes |
+| app → bridge | `{"type":"logout"}`: ends the session; the bridge closes with code 4001 (as it does when a session is ended with `users.py`) |
 | bridge → app | `{"type":"status","px4Connected":true,"px4Version":"1.16.2","geofence":{…},"returnAltM":99,"returnPathPoints":4,"config":{…},"ai":true,"route":{"id":"…","current":3,"total":14,"state":"flying"}}` on connect and on change (`config`: the sim settings; `ai`: routes in words are available; `route`: the route PX4 is flying, the point it's flying to and `flying`/`paused`/`done`/`stopped`, or null) |
 | app → bridge | `{"type":"command","id":"…","action":"flyRoute","routeId":"…","points":[{"lat","lon","relAltM","through"?,"holdS"?,"action"?:"takeoff"\|"land"},…]}`: upload the route as a PX4 mission and start it (from the ground it must start with a take-off; it arms); `pauseRoute` / `resumeRoute`: hold, carry on (see [sim/bridge/route.py](sim/bridge/route.py)) |
 | bridge → app | `{"type":"state","state":{…}}` at 20 Hz, same fields as the app's `DroneState` |

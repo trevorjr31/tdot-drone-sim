@@ -3,6 +3,7 @@ import { CesiumViewer, type TilesStatus } from './components/CesiumViewer'
 import { DroneHud } from './components/DroneHud'
 import { DronePanel } from './components/DronePanel'
 import { GeofenceInfo } from './components/GeofenceInfo'
+import { LoginScreen } from './components/LoginScreen'
 import { SimSettings } from './components/SimSettings'
 import { LayerList } from './components/LayerList'
 import { SettingsMenu, SettingsSection } from './components/SettingsMenu'
@@ -83,6 +84,18 @@ function App() {
         <DronePanel {...drone.panel} routeSearch={<SearchBox api={searchApi} />} />
       </aside>
       <SettingsMenu>
+        {drone.auth.user && (
+          <SettingsSection title="Account">
+            <div className="account">
+              <span className="account__who">
+                {drone.auth.user.name} <span className="account__role">· {drone.auth.user.role}</span>
+              </span>
+              <button type="button" className="btn btn--small" onClick={drone.auth.logout}>
+                Log out
+              </button>
+            </div>
+          </SettingsSection>
+        )}
         <SettingsSection title="Layers">
           <LayerList visibility={visibility} status={layerStatus} onToggle={toggle} />
         </SettingsSection>
@@ -117,7 +130,11 @@ function App() {
             key={JSON.stringify(drone.simConfig)}
             config={drone.simConfig}
             onSave={drone.updateSimConfig}
-            canSave={drone.panel.px4.status === 'connected' || drone.panel.px4.status === 'px4-offline'}
+            canSave={
+              drone.auth.user?.role === 'pilot' &&
+              (drone.panel.px4.status === 'connected' || drone.panel.px4.status === 'px4-offline')
+            }
+            lockedReason={drone.auth.user?.role === 'viewer' ? 'Viewers can see these but not change them.' : undefined}
           />
         </SettingsSection>
         <p className="layer-panel__footer">
@@ -144,6 +161,7 @@ function App() {
         </div>
       )}
       {dataError && <div className="banner banner-bottom">City of Toronto layers unavailable: {dataError}</div>}
+      {drone.auth.status === 'login-needed' && <LoginScreen onLogin={drone.auth.login} />}
     </>
   )
 }

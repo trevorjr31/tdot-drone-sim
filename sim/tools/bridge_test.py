@@ -1,10 +1,16 @@
 """
 End-to-end test of PX4 + bridge, over the same WebSocket protocol the browser uses:
-check the City of Toronto geofence is loaded, fly a planned route as a PX4 mission (take
+log in (nothing before logging in, a wrong password, a viewer can't fly, logging back in
+with the session token), check the City of Toronto geofence is loaded, fly a planned route as a PX4 mission (take
 off, a stop, a hover, a pause, a circle point, land), take off, fly forward with keyboard-style
 velocity messages, let go (hover, then PX4 Hold), fly to a point, climb into the 120 m
 ceiling (PX4 must switch to Return), crash (motors cut: it must fall and disarm), and
 reset (PX4 restarts: back on the ground at home, geofence uploaded again).
+
+It logs in as two test users; add them first (the password is the one below):
+
+    printf 'e2e-password\n' | docker compose exec -T bridge python users.py add e2e-pilot --password-stdin
+    printf 'e2e-password\n' | docker compose exec -T bridge python users.py add e2e-viewer --role viewer --password-stdin
 
     docker run --rm --network container:tdot-px4 -v "$PWD/sim/tools:/tools:ro" \
       python:3.12-slim sh -c "pip install -q -r /tools/requirements.txt && python /tools/bridge_test.py"
@@ -24,6 +30,9 @@ TAKEOFF_ALT_M = 20.0
 # PX4 treats a fly-to target as reached within a few metres (its acceptance radius).
 ARRIVAL_RADIUS_M = 5.0
 CEILING_M = 120.0  # bridge's FENCE_CEILING_M
+PILOT = os.environ.get("E2E_PILOT", "e2e-pilot")
+VIEWER = os.environ.get("E2E_VIEWER", "e2e-viewer")
+PASSWORD = os.environ.get("E2E_PASSWORD", "e2e-password")
 
 
 def distance_m(lat1, lon1, lat2, lon2):
@@ -95,9 +104,54 @@ class Client:
             sys.exit(f"FAIL: timed out after {timeout}s waiting for {what} (last state: {self.state})")
 
 
+async def recv_type(ws, kind: str, timeout: float = 10) -> dict:
+    """The next message of this type (skipping others)."""
+    async with asyncio.timeout(timeout):
+        while True:
+            msg = json.loads(await ws.recv())
+            if msg["type"] == kind:
+                return msg
+
+
+async def login(ws, **msg) -> dict:
+    await ws.send(json.dumps(msg))
+    return await recv_type(ws, "auth")
+
+
+async def check_login() -> str:
+    """Logging in works as it should; returns a pilot's session token."""
+    async with connect(BRIDGE_URL) as ws:
+        await ws.send(json.dumps({"type": "command", "id": "early", "action": "takeoff"}))
+        ack = await recv_type(ws, "ack")
+        if ack["ok"] or "Log in" not in ack["error"]:
+            sys.exit(f"FAIL: a command before logging in should be refused: {ack}")
+        bad = await login(ws, type="login", username=PILOT, password="wrong password")
+        if bad["ok"]:
+            sys.exit("FAIL: a wrong password was accepted")
+        viewer = await login(ws, type="login", username=VIEWER, password=PASSWORD)
+        if not viewer["ok"] or viewer["user"]["role"] != "viewer":
+            sys.exit(f"FAIL: viewer login: {viewer}")
+        await recv_type(ws, "status")
+        await ws.send(json.dumps({"type": "command", "id": "v1", "action": "takeoff"}))
+        ack = await recv_type(ws, "ack")
+        if ack["ok"] or "viewer" not in ack["error"]:
+            sys.exit(f"FAIL: a viewer's command should be refused: {ack}")
+        print(f"Login: refused before login and with a wrong password; {VIEWER} can watch but not fly")
+    async with connect(BRIDGE_URL) as ws:
+        pilot = await login(ws, type="login", username=PILOT, password=PASSWORD)
+        if not pilot["ok"] or not pilot.get("token"):
+            sys.exit(f"FAIL: pilot login: {pilot} (did you add the test users? see the docstring)")
+        return pilot["token"]
+
+
 async def main():
     print(f"Connecting to bridge at {BRIDGE_URL}…")
+    token = await check_login()
     async with connect(BRIDGE_URL) as ws:
+        resumed = await login(ws, type="resume", token=token)
+        if not resumed["ok"] or resumed["user"]["name"] != PILOT:
+            sys.exit(f"FAIL: logging back in with the session token: {resumed}")
+        print(f"Login: {PILOT} logged back in with the saved session")
         c = Client(ws)
         pump = asyncio.create_task(c.pump())
 
