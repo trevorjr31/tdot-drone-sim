@@ -1,6 +1,17 @@
 import type { VelocityCommand } from './keyboardFlight'
 import { parseComposePlan, type ComposePlan } from './routeCompose'
-import { parseRuns, parseSavedRoute, parseSavedRoutes, type HistoryRun, type RoutePlan, type SavedRoute } from './routeLibrary'
+import {
+  parseRuns,
+  parseSavedRoute,
+  parseSavedRoutes,
+  parseSchedule,
+  parseSchedules,
+  type HistoryRun,
+  type RoutePlan,
+  type SavedRoute,
+  type Schedule,
+  type ScheduleSpec,
+} from './routeLibrary'
 import type { MissionItem } from './routePlan'
 import { parseSimConfig, type SimConfig } from './simConfig'
 import type { DroneSource, DroneState } from './types'
@@ -432,6 +443,41 @@ export class BridgeConnection {
     return this.send('deleteTemplate', { templateId }, COMMAND_TIMEOUT_MS, 'No reply from the bridge')
   }
 
+  /** The scheduled routes, the next first, and the time zone their times are in. */
+  async schedules(): Promise<{ schedules: Schedule[]; timeZone: string }> {
+    const ack = await this.send('schedules', {}, COMMAND_TIMEOUT_MS, 'No reply from the bridge')
+    return { schedules: parseSchedules(ack.schedules), timeZone: typeof ack.timeZone === 'string' ? ack.timeZone : 'America/Toronto' }
+  }
+
+  /** Schedule a route for a drone on the ground: its mission points start where it is now. */
+  async scheduleRoute(p: {
+    droneId: number
+    name: string
+    plan: RoutePlan
+    points: MissionItem[]
+    batteryNeeded: number
+    spec: ScheduleSpec
+  }): Promise<Schedule> {
+    const ack = await this.send('scheduleRoute', p, COMMAND_TIMEOUT_MS, 'No reply from the bridge')
+    const s = parseSchedule(ack.schedule)
+    if (!s) throw new Error('The bridge didn’t schedule it')
+    return s
+  }
+
+  pauseSchedule(scheduleId: number, paused: boolean): Promise<unknown> {
+    return this.send('pauseSchedule', { scheduleId, paused }, COMMAND_TIMEOUT_MS, 'No reply from the bridge')
+  }
+
+  /** Fly a scheduled route now, with the same checks: started, or skipped and why. */
+  async runSchedule(scheduleId: number): Promise<{ result: 'started' | 'skipped'; note: string | null }> {
+    const ack = await this.send('runSchedule', { scheduleId }, COMMAND_TIMEOUT_MS, 'No reply from the bridge')
+    return { result: ack.result === 'started' ? 'started' : 'skipped', note: typeof ack.note === 'string' ? ack.note : null }
+  }
+
+  deleteSchedule(scheduleId: number): Promise<unknown> {
+    return this.send('deleteSchedule', { scheduleId }, COMMAND_TIMEOUT_MS, 'No reply from the bridge')
+  }
+
   /** Keyboard flying for one drone: fire-and-forget (the bridge streams it to PX4). */
   sendVelocity(droneId: number, v: VelocityCommand) {
     if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: 'velocity', droneId, ...v }))
@@ -689,6 +735,10 @@ export class DroneLink implements DroneSource {
   }
   composeRoute(text: string, context: ComposeContext) {
     return this.conn.composeRoute(text, context)
+  }
+  /** Schedule a route for this drone (see BridgeConnection.scheduleRoute). */
+  scheduleRoute(p: { name: string; plan: RoutePlan; points: MissionItem[]; batteryNeeded: number; spec: ScheduleSpec }) {
+    return this.conn.scheduleRoute({ ...p, droneId: this.id })
   }
 
   subscribe(listener: (s: DroneState) => void) {

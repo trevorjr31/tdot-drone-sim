@@ -103,7 +103,7 @@ A pilot's own command (Pause, Take over controls, a fly-to) ends a hold straight
 
 The bridge keeps what it saves in `data/` in the project, mounted into its
 container at `/config` and git-ignored: `sim-config.json` (the sim settings) and `tdot.db`
-(SQLite: users and sessions, the route history and saved routes; `tdot.db-wal` and `tdot.db-shm` are SQLite's working files and
+(SQLite: users and sessions, the route history, saved routes and schedules; `tdot.db-wal` and `tdot.db-shm` are SQLite's working files and
 belong with it). It survives restarts and rebuilds; deleting the folder starts afresh (no
 users, default settings). To back up the database in one file while the bridge runs:
 
@@ -314,12 +314,13 @@ Each request costs roughly 1–3 cents (Opus 5.5 at $4 / $20 per million tokens 
 The bridge's unit tests for it use a fake client, no key needed:
 
 ```bash
-docker run --rm --entrypoint python tdot/px4-bridge:dev -m unittest compose_test plans_test route_test store_test traffic_test -v
+docker run --rm --entrypoint python tdot/px4-bridge:dev -m unittest compose_test plans_test route_test schedule_test store_test traffic_test -v
 ```
 
 (`route_test` checks the route points the bridge accepts for missions; `store_test` the
-user accounts, password checks and sessions, the route history and saved routes, and the
-`users.py` command; `plans_test` the route plans they keep.)
+user accounts, password checks and sessions, the route history, saved routes and schedules, and the
+`users.py` command; `plans_test` the route plans they keep; `schedule_test` when scheduled
+routes fly, through the clock changes, and the checks before each one.)
 
 ### Route history and saved routes
 
@@ -347,6 +348,34 @@ is kept as its stopping points, named "Point 1", "Point 2", …. See
 [sim/bridge/plans.py](sim/bridge/plans.py), [sim/bridge/store.py](sim/bridge/store.py)
 and [frontend/src/components/RouteLibrary.tsx](frontend/src/components/RouteLibrary.tsx).
 
+### Scheduled routes
+
+A route can be flown at set times by the bridge, with nobody watching: once on a date, every
+day, on weekdays, at weekends or on chosen days, at a time in Toronto time (`SCHEDULE_TZ`).
+Plan the route for a drone on the ground (or load a saved one), then in the **Saved routes &
+history** card press **Schedule it…**, name it and choose when. The **Scheduled** tab lists
+the schedules: when each flies next, how the last run went and the battery it needs, with
+**Fly it now** (the same checks, straight away; the next time stays as it was), **Pause** /
+**Resume** and **Delete…**.
+
+The bridge has no building data to plan with, so the app works out the route's mission
+points when you schedule it, from where the drone is then, with the usual checks (buildings,
+ceiling, landing on a roof, battery). The bridge keeps them and flies those. Before each run
+it checks that:
+
+- PX4 is up and the drone isn't being reset;
+- the drone is on the ground and disarmed, within 10 m of where the route starts;
+- no route is flying or waiting, and nobody is flying it with the keyboard;
+- nobody but the pilot who scheduled it has control;
+- the battery covers the route, the way home and the reserve.
+
+If one fails, or the route would meet another drone and waiting the time the bridge suggests
+won't clear it, the run is skipped and goes in the history with why (for example "Skipped:
+not enough battery (35%, it needs 40%)"). A run the bridge missed by over 5 minutes because
+it wasn't running is skipped too, not flown late. Routes it starts are in the history with
+the schedule's name. A pilot can take control of a drone flying a scheduled route as usual.
+See [sim/bridge/schedule.py](sim/bridge/schedule.py).
+
 ### Smoke tests
 
 `flight_test.py` and `bridge_test.py` check home is in Toronto, take off to 20 m and land. `flight_test.py` talks to PX4
@@ -358,7 +387,9 @@ that is refused), checks the geofence is loaded and the 20 Hz state rate, flies 
 a mission (take off, a stop, a hover, a pause and resume, a turning point, then land at the
 right spot; a route from the ground without a take-off is refused), checks the route's
 entry in the history (who, which drone, done, distance, battery) and saves, replaces,
-lists and deletes a saved route (a viewer can read the history but not save), flies forward
+lists and deletes a saved route (a viewer can read the history but not save), schedules a
+route from where the drone is and flies it now (skipped with too little battery, then flown;
+both in the history), flies forward
 with keyboard-style velocity messages, checks the hover and hand-back to Hold, flies to a
 point 60 m north, sets a return height and checks Return climbs to it before heading home,
 checks bad sim settings are refused and a good one is saved and reported,

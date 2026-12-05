@@ -34,6 +34,13 @@ Once logged in (drone messages carry "droneId", see "Drones" below):
                     "text"?: str, "context"?: {...},  (composeRoute: the pilot's words, see compose.py)
                     "routeId"?: str, "points"?: [...],  (flyRoute: the route's points, see route.py)
                     "waitS"?: n, "ignoreTraffic"?: bool}  (flyRoute: start later; skip the traffic check)
+                     Saved routes and schedules (store.py, schedule.py), no PX4 needed: "history"
+                     (viewers too) → "runs"; "templates" (viewers too) → "templates"; "saveTemplate"
+                     {name, plan, replace?}; "deleteTemplate" {templateId}; "schedules" (viewers too)
+                     → "schedules", "timeZone"; "scheduleRoute" {droneId, name, plan, points,
+                     batteryNeeded, spec}; "pauseSchedule" {scheduleId, paused}; "runSchedule"
+                     {scheduleId} → "result" (started|skipped), "note" (fly it now, with the same
+                     checks); "deleteSchedule" {scheduleId}.
                    {"type": "velocity", "droneId": n, "forwardMs": n, "rightMs": n, "downMs": n, "yawRateDegS": n}
                      Keyboard flying: body-frame velocity, sent ~10 Hz while keys are held.
                      The bridge switches PX4 to offboard mode and streams the setpoint. If the
@@ -149,6 +156,8 @@ from websockets.exceptions import ConnectionClosed
 
 import compose
 import plans
+import route
+import schedule
 import store
 import traffic
 from drone import RATE_HZ, Drone, TrafficConflict
@@ -165,6 +174,7 @@ LOGIN_LOCK_FAILS = 5
 LOGIN_LOCK_S = 300.0
 SESSION_CHECK_S = 5.0
 AUTH_CLOSE_CODE = 4001  # closed because the session ended: log in again, don't just reconnect
+SCHEDULE_CHECK_S = 5.0  # how often due schedules are looked for
 WS_HOST = os.environ.get("WS_HOST", "0.0.0.0")
 WS_PORT = int(os.environ.get("WS_PORT", "8765"))
 # Sim config (see module docstring): name → (type, min, max, default) for numbers,
@@ -290,6 +300,7 @@ class Bridge:
         self.drones: dict[int, Drone] = {i: Drone(self, i, name, url) for i, name, url in drones}
         # Who controls each drone: {drone id: {"user": name, "awaySince": monotonic time or None}}.
         self.claims: dict[int, dict] = {}
+        # Scheduled routes (schedule.py) that are due are started from watch_schedules.
         # Shared local frame for separation checks: city hall, where the homes are.
         self.frame = traffic.Frame(43.65255, -79.38330)
 
@@ -518,6 +529,93 @@ class Bridge:
 
     # --- connections ------------------------------------------------------------
 
+    # --- scheduled routes (schedule.py) ----------------------------------------------
+
+    async def watch_schedules(self) -> None:
+        """Starts (or skips) the scheduled routes that are due, every few seconds."""
+        while True:
+            await asyncio.sleep(SCHEDULE_CHECK_S)
+            now = time.time()
+            try:
+                due = self.store.due_schedules(now)
+            except Exception as e:  # noqa: BLE001
+                log.warning("Couldn't read the schedules: %s", e)
+                continue
+            for sc in due:
+                try:
+                    await self.run_schedule(sc, now)
+                except Exception:  # noqa: BLE001 - one bad schedule mustn't stop the others
+                    log.exception("Schedule %s failed", sc["id"])
+
+    async def run_schedule(self, sc: dict, now: float, by_hand: bool = False) -> tuple[str, str | None]:
+        """
+        One run of a schedule: the checks, then the route (waiting for another drone if it must),
+        or a skip. by_hand: "Fly it now" (the next time stays). Returns ("started"|"skipped", note).
+        """
+        drone = self.drones.get(sc["droneId"])
+        due = now if by_hand else sc["nextAt"] / 1000
+        user = sc["createdBy"]
+        tag = {"id": sc["id"], "name": sc["name"]}
+        reason = None
+        note = None
+        if drone is None:
+            reason = f"there's no drone {sc['droneId']}"
+        elif now - due > schedule.MISSED_AFTER_S:
+            reason = f"missed: the bridge wasn't running at {schedule.clock(due)}"
+        else:
+            points = self.store.schedule_points(sc["id"])
+            claim = self.claims.get(drone.id)
+            controller = claim["user"] if claim and claim["user"] != user else None
+            reason = schedule.preflight(drone.preflight_state(points[0], sc["batteryNeeded"], controller))
+            if not reason:
+                msg = {"points": points, "plan": sc["plan"], "routeId": f"schedule-{sc['id']}-{int(due)}"}
+                try:
+                    try:
+                        await drone.fly_route(msg, user, tag)
+                    except TrafficConflict as e:
+                        if not e.wait_s:
+                            raise
+                        await drone.fly_route({**msg, "waitS": e.wait_s}, user, tag)
+                        note = f"waited {e.wait_s:.0f} s for {self.drones[e.other_id].name}"
+                except Exception as e:  # noqa: BLE001
+                    reason = f"it couldn't start: {e}"
+        name = drone.name if drone else f"Drone {sc['droneId']}"
+        if reason:
+            battery = drone.s["battery"] if drone else None
+            self.store.skipped_run(sc["droneId"], name, user, sc["plan"], battery, tag, reason)
+            self.store.schedule_ran(sc["id"], due, "skipped", reason, now, advance=not by_hand)
+            log.info("Scheduled route %r on %s skipped: %s", sc["name"], name, reason)
+            if drone:
+                self.broadcast_notice(drone.id, f"Scheduled route “{sc['name']}” skipped: {reason}")
+            return "skipped", reason
+        self.store.schedule_ran(sc["id"], due, "started", note, now, advance=not by_hand)
+        log.info("Scheduled route %r started on %s%s%s", sc["name"], name, " by hand" if by_hand else "", f" ({note})" if note else "")
+        return "started", note
+
+    def add_schedule(self, ws: ServerConnection, drone: Drone | None, msg: dict) -> dict:
+        """A pilot scheduled the route planned for a drone on the ground, from where it is."""
+        if drone is None:
+            raise ValueError(f"Unknown drone: {msg.get('droneId')}")
+        s = drone.s
+        if not drone.have_position:
+            raise ValueError(f"No position for {drone.name} yet")
+        if s["inAir"]:
+            raise ValueError(f"Land {drone.name} first: a scheduled route starts from where it's on the ground")
+        plan = plans.clean_plan(msg.get("plan"))
+        if plan["kind"] != "route":
+            raise ValueError("Only a planned route can be scheduled")
+        points = route.parse_points(msg.get("points"), {"lat": s["lat"], "lon": s["lon"], "inAir": False}, self.config["ceilingM"])
+        if points[0]["action"] != "takeoff" or schedule.distance_m(s["lat"], s["lon"], points[0]["lat"], points[0]["lon"]) > schedule.START_RADIUS_M:
+            raise ValueError("A scheduled route must take off from where the drone is")
+        need = msg.get("batteryNeeded")
+        if isinstance(need, bool) or not isinstance(need, (int, float)) or not 0 < need <= 1:
+            raise ValueError("batteryNeeded must be over 0 and at most 1")
+        spec = schedule.clean_spec(msg.get("spec"))
+        user = self.sessions[ws]["user"]["name"]
+        sc = self.store.add_schedule(msg.get("name"), drone.id, plan, msg["points"], float(need), spec, user)
+        log.info("Scheduled %r on %s, %s, by %s", sc["name"], drone.name, schedule.describe(spec), user)
+        return sc
+
     async def handle_client(self, ws: ServerConnection) -> None:
         if not await self.authenticate(ws):
             self.sessions.pop(ws, None)
@@ -567,6 +665,9 @@ class Bridge:
                 reply["runs"] = self.store.runs(limit, drone_id)
             elif action == "templates":
                 reply["templates"] = self.store.templates()
+            elif action == "schedules":
+                reply["schedules"] = self.store.schedules()
+                reply["timeZone"] = schedule.TZ_NAME
             elif not self.can_fly(ws):
                 raise ValueError("You're logged in as a viewer: you can watch, not fly")
             elif action == "saveTemplate":
@@ -579,6 +680,20 @@ class Bridge:
             elif action == "deleteTemplate":
                 self.store.delete_template(msg.get("templateId"))
                 log.info("Saved route %s deleted by %s", msg.get("templateId"), self.sessions[ws]["user"]["name"])
+            elif action == "scheduleRoute":
+                reply["schedule"] = self.add_schedule(ws, drone, msg)
+            elif action == "pauseSchedule":
+                reply["schedule"] = self.store.set_schedule_enabled(msg.get("scheduleId"), msg.get("paused") is not True)
+                log.info("Schedule %s %s by %s", msg.get("scheduleId"), "paused" if msg.get("paused") is True else "resumed",
+                         self.sessions[ws]["user"]["name"])
+            elif action == "runSchedule":
+                # "Fly it now": the same checks and history as at its time; the next time stays.
+                sc = self.store.schedule(msg.get("scheduleId"))
+                log.info("Schedule %r flown now by %s", sc["name"], self.sessions[ws]["user"]["name"])
+                reply["result"], reply["note"] = await self.run_schedule(sc, time.time(), by_hand=True)
+            elif action == "deleteSchedule":
+                self.store.delete_schedule(msg.get("scheduleId"))
+                log.info("Schedule %s deleted by %s", msg.get("scheduleId"), self.sessions[ws]["user"]["name"])
             elif action == "config":
                 # A setting, not a flight command: works without PX4, leaves keyboard flying alone.
                 await self.update_config(msg.get("config"))
@@ -629,6 +744,7 @@ async def main() -> None:
         log.info("WebSocket listening on ws://%s:%d", WS_HOST, WS_PORT)
         asyncio.create_task(bridge.watch_sessions())
         asyncio.create_task(bridge.watch_traffic())
+        asyncio.create_task(bridge.watch_schedules())
         for d in bridge.drones.values():
             await d.run_px4()
         await bridge.broadcast_state()

@@ -2,7 +2,8 @@
 The bridge's saved data, in one SQLite file (DB_FILE: /config/tdot.db, which docker-compose.yml
 mounts from data/ in the project): user accounts and login sessions, the route history
 (every run: who, which drone, when, the plan, how it went, distance and battery) and
-templates (named plans to fly again); schedules later. Plans are JSON (see plans.py).
+templates (named plans to fly again) and schedules (routes flown at set times, see
+schedule.py). Plans are JSON (see plans.py).
 
 No database server: SQLite is a file and Python's standard library. Only the bridge process
 writes to it, plus the users.py command (run inside the bridge container) for accounts.
@@ -24,6 +25,8 @@ import re
 import secrets
 import sqlite3
 import time
+
+import schedule
 
 DB_FILE = os.environ.get("DB_FILE", "/config/tdot.db")
 
@@ -81,6 +84,48 @@ MIGRATIONS = [
       created_at REAL NOT NULL,
       updated_at REAL NOT NULL
     );
+    """,
+    # Schedules, and runs that were skipped (a scheduled route that couldn't start) or started
+    # by a schedule. SQLite can't change a CHECK, so runs is rebuilt.
+    """
+    CREATE TABLE schedules (
+      id INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      drone_id INTEGER NOT NULL,
+      plan TEXT NOT NULL,
+      points TEXT NOT NULL,
+      battery_needed REAL NOT NULL,
+      spec TEXT NOT NULL,
+      next_at REAL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_by TEXT NOT NULL,
+      created_at REAL NOT NULL,
+      last_at REAL,
+      last_result TEXT,
+      last_note TEXT
+    );
+    CREATE TABLE runs_new (
+      id INTEGER PRIMARY KEY,
+      drone_id INTEGER NOT NULL,
+      drone_name TEXT NOT NULL,
+      user TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('route', 'return')),
+      plan TEXT NOT NULL,
+      started_at REAL NOT NULL,
+      ended_at REAL,
+      result TEXT CHECK (result IN ('done', 'stopped', 'interrupted', 'skipped')),
+      note TEXT,
+      distance_m REAL NOT NULL DEFAULT 0,
+      battery_start REAL,
+      battery_end REAL,
+      schedule_id INTEGER,
+      schedule_name TEXT
+    );
+    INSERT INTO runs_new (id, drone_id, drone_name, user, kind, plan, started_at, ended_at, result, note, distance_m, battery_start, battery_end)
+      SELECT id, drone_id, drone_name, user, kind, plan, started_at, ended_at, result, note, distance_m, battery_start, battery_end FROM runs;
+    DROP TABLE runs;
+    ALTER TABLE runs_new RENAME TO runs;
+    CREATE INDEX runs_started ON runs(started_at);
     """,
 ]
 MAX_TEMPLATE_NAME_CHARS = 60
@@ -252,14 +297,28 @@ class Store:
 
     # --- route history -----------------------------------------------------------
 
-    def start_run(self, drone_id: int, drone_name: str, user: str, plan: dict, battery: float | None) -> int:
-        """A route (or flight home) started: its row, open until finish_run."""
+    def start_run(
+        self, drone_id: int, drone_name: str, user: str, plan: dict, battery: float | None, schedule: dict | None = None
+    ) -> int:
+        """A route (or flight home) started: its row, open until finish_run. `schedule`: {"id", "name"} if one started it."""
         cur = self.db.execute(
-            """INSERT INTO runs (drone_id, drone_name, user, kind, plan, started_at, battery_start)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (drone_id, drone_name, user, plan.get("kind", "route"), json.dumps(plan), time.time(), battery),
+            """INSERT INTO runs (drone_id, drone_name, user, kind, plan, started_at, battery_start, schedule_id, schedule_name)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (drone_id, drone_name, user, plan.get("kind", "route"), json.dumps(plan), time.time(), battery,
+             schedule and schedule["id"], schedule and schedule["name"]),
         )
         return cur.lastrowid
+
+    def skipped_run(self, drone_id: int, drone_name: str, user: str, plan: dict, battery: float | None, schedule: dict, note: str) -> int:
+        """A scheduled route that couldn't start: in the history, with why."""
+        now = time.time()
+        return self.db.execute(
+            """INSERT INTO runs (drone_id, drone_name, user, kind, plan, started_at, ended_at, result, note,
+                                 battery_start, battery_end, schedule_id, schedule_name)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'skipped', ?, ?, ?, ?, ?)""",
+            (drone_id, drone_name, user, plan.get("kind", "route"), json.dumps(plan), now, now, note, battery, battery,
+             schedule["id"], schedule["name"]),
+        ).lastrowid
 
     def finish_run(self, run_id: int, result: str, distance_m: float, battery: float | None, note: str | None = None) -> None:
         self.db.execute(
@@ -294,6 +353,8 @@ class Store:
                 "distanceM": r["distance_m"],
                 "batteryStart": r["battery_start"],
                 "batteryEnd": r["battery_end"],
+                "scheduleId": r["schedule_id"],
+                "scheduleName": r["schedule_name"],
             }
             for r in rows
         ]
@@ -345,3 +406,86 @@ class Store:
             }
             for r in rows
         ]
+
+    # --- schedules (schedule.py) ---------------------------------------------------
+
+    def add_schedule(self, name, drone_id: int, plan: dict, points: list, battery_needed: float, spec: dict, user: str) -> dict:
+        """A route to fly at set times (spec, checked by schedule.clean_spec): refused if it never would."""
+        name = self.check_template_name(name)
+        next_at = schedule.next_after(spec, time.time())
+        if next_at is None:
+            raise StoreError("That time has passed")
+        if self.db.execute("SELECT COUNT(*) FROM schedules").fetchone()[0] >= schedule.MAX_SCHEDULES:
+            raise StoreError(f"There are already {schedule.MAX_SCHEDULES} schedules: delete some first")
+        schedule_id = self.db.execute(
+            """INSERT INTO schedules (name, drone_id, plan, points, battery_needed, spec, next_at, created_by, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (name, drone_id, json.dumps(plan), json.dumps(points), battery_needed, json.dumps(spec), next_at, user, time.time()),
+        ).lastrowid
+        return self.schedule(schedule_id)
+
+    def _schedule_row(self, r) -> dict:
+        return {
+            "id": r["id"],
+            "name": r["name"],
+            "droneId": r["drone_id"],
+            "plan": json.loads(r["plan"]),
+            "batteryNeeded": r["battery_needed"],
+            "spec": json.loads(r["spec"]),
+            "nextAt": int(r["next_at"] * 1000) if r["next_at"] is not None else None,
+            "enabled": bool(r["enabled"]),
+            "createdBy": r["created_by"],
+            "createdAt": int(r["created_at"] * 1000),
+            "lastAt": int(r["last_at"] * 1000) if r["last_at"] is not None else None,
+            "lastResult": r["last_result"],
+            "lastNote": r["last_note"],
+        }
+
+    def schedule(self, schedule_id) -> dict:
+        r = self.db.execute("SELECT * FROM schedules WHERE id = ?", (schedule_id,)).fetchone()
+        if not r:
+            raise StoreError("No such schedule")
+        return self._schedule_row(r)
+
+    def schedules(self) -> list[dict]:
+        """All schedules, the next to run first (paused and finished ones last)."""
+        rows = self.db.execute("SELECT * FROM schedules ORDER BY enabled DESC, next_at IS NULL, next_at, id")
+        return [self._schedule_row(r) for r in rows]
+
+    def schedule_points(self, schedule_id: int) -> list:
+        return json.loads(self.db.execute("SELECT points FROM schedules WHERE id = ?", (schedule_id,)).fetchone()["points"])
+
+    def due_schedules(self, now: float) -> list[dict]:
+        rows = self.db.execute("SELECT * FROM schedules WHERE enabled = 1 AND next_at IS NOT NULL AND next_at <= ? ORDER BY next_at", (now,))
+        return [self._schedule_row(r) for r in rows]
+
+    def schedule_ran(self, schedule_id: int, due: float, result: str, note: str | None, now: float, advance: bool = True) -> None:
+        """
+        A run happened (or was skipped): record it and move on to the next time (None: a one-off
+        is finished). advance=False: flown now by hand, the next time stays as it was.
+        """
+        if not advance:
+            self.db.execute("UPDATE schedules SET last_at = ?, last_result = ?, last_note = ? WHERE id = ?", (due, result, note, schedule_id))
+            return
+        spec = json.loads(self.db.execute("SELECT spec FROM schedules WHERE id = ?", (schedule_id,)).fetchone()["spec"])
+        next_at = schedule.next_after(spec, max(now, due))
+        self.db.execute(
+            "UPDATE schedules SET next_at = ?, enabled = ?, last_at = ?, last_result = ?, last_note = ? WHERE id = ?",
+            (next_at, int(next_at is not None), due, result, note, schedule_id),
+        )
+
+    def set_schedule_enabled(self, schedule_id, enabled: bool) -> dict:
+        """Pause or resume. Resuming picks the next time from now (a finished one-off can't be resumed)."""
+        current = self.schedule(schedule_id)
+        if not enabled:
+            self.db.execute("UPDATE schedules SET enabled = 0 WHERE id = ?", (schedule_id,))
+            return self.schedule(schedule_id)
+        next_at = schedule.next_after(current["spec"], max(time.time(), (current["lastAt"] or 0) / 1000))
+        if next_at is None:
+            raise StoreError("That time has passed: schedule it again")
+        self.db.execute("UPDATE schedules SET enabled = 1, next_at = ? WHERE id = ?", (next_at, schedule_id))
+        return self.schedule(schedule_id)
+
+    def delete_schedule(self, schedule_id) -> None:
+        if not isinstance(schedule_id, int) or not self.db.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,)).rowcount:
+            raise StoreError("No such schedule")

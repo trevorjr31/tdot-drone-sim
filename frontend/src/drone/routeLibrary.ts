@@ -32,13 +32,15 @@ export type HistoryRun = {
   /** ms since the epoch */
   startedAt: number
   endedAt: number | null
-  /** null: still flying. */
-  result: 'done' | 'stopped' | 'interrupted' | null
-  /** Why it stopped ("landed by the pilot", "keyboard flying took over", …). */
+  /** null: still flying. skipped: a scheduled route that couldn't start (`note` says why). */
+  result: 'done' | 'stopped' | 'interrupted' | 'skipped' | null
+  /** Why it stopped or was skipped ("landed by the pilot", "not enough battery (35%, it needs 40%)", …). */
   note: string | null
   distanceM: number
   batteryStart: number | null
   batteryEnd: number | null
+  /** The schedule that started (or skipped) it, if one did. */
+  scheduleName: string | null
 }
 
 /** A named plan, to fly again on any drone. */
@@ -66,7 +68,7 @@ export function parsePlan(raw: unknown): RoutePlan | null {
   }
 }
 
-const RESULTS = ['done', 'stopped', 'interrupted'] as const
+const RESULTS = ['done', 'stopped', 'interrupted', 'skipped'] as const
 
 export function parseRuns(raw: unknown): HistoryRun[] {
   if (!Array.isArray(raw)) return []
@@ -90,6 +92,7 @@ export function parseRuns(raw: unknown): HistoryRun[] {
       distanceM: typeof o.distanceM === 'number' ? o.distanceM : 0,
       batteryStart: typeof o.batteryStart === 'number' ? o.batteryStart : null,
       batteryEnd: typeof o.batteryEnd === 'number' ? o.batteryEnd : null,
+      scheduleName: typeof o.scheduleName === 'string' ? o.scheduleName : null,
     })
   }
   return out
@@ -129,4 +132,85 @@ export function describePlan(plan: RoutePlan): string {
   const shown = names.length > 3 ? `${names.slice(0, 2).join(' → ')} → … → ${names[names.length - 1]}` : names.join(' → ')
   const end = plan.ending === 'land' ? ', then land' : plan.ending === 'return' ? ', then home' : ''
   return `${shown}${end}`
+}
+
+/**
+ * When a scheduled route flies, in the bridge's time zone (Toronto): once on a date, or on
+ * chosen days of the week (0 is Monday). See sim/bridge/schedule.py.
+ */
+export type ScheduleSpec = { at: string; date: string } | { at: string; days: number[] }
+
+/** A route flown at set times by the bridge, from where the drone was when it was scheduled. */
+export type Schedule = {
+  id: number
+  name: string
+  droneId: number
+  plan: RoutePlan
+  spec: ScheduleSpec
+  /** Battery the drone needs to start (0–1): the route, the way home and the reserve. */
+  batteryNeeded: number
+  /** ms since the epoch; null when a one-off has run. */
+  nextAt: number | null
+  enabled: boolean
+  createdBy: string
+  lastAt: number | null
+  /** started or skipped (lastNote says why). */
+  lastResult: 'started' | 'skipped' | null
+  lastNote: string | null
+}
+
+function parseSpec(raw: unknown): ScheduleSpec | null {
+  if (!raw || typeof raw !== 'object') return null
+  const o = raw as Record<string, unknown>
+  if (typeof o.at !== 'string') return null
+  if (typeof o.date === 'string') return { at: o.at, date: o.date }
+  if (Array.isArray(o.days) && o.days.every((d) => typeof d === 'number')) return { at: o.at, days: o.days as number[] }
+  return null
+}
+
+export function parseSchedule(raw: unknown): Schedule | null {
+  if (!raw || typeof raw !== 'object') return null
+  const o = raw as Record<string, unknown>
+  const plan = parsePlan(o.plan)
+  const spec = parseSpec(o.spec)
+  if (!plan || !spec || typeof o.id !== 'number' || typeof o.droneId !== 'number' || typeof o.name !== 'string') return null
+  return {
+    id: o.id,
+    name: o.name,
+    droneId: o.droneId,
+    plan,
+    spec,
+    batteryNeeded: typeof o.batteryNeeded === 'number' ? o.batteryNeeded : 0,
+    nextAt: typeof o.nextAt === 'number' ? o.nextAt : null,
+    enabled: o.enabled === true,
+    createdBy: typeof o.createdBy === 'string' ? o.createdBy : '',
+    lastAt: typeof o.lastAt === 'number' ? o.lastAt : null,
+    lastResult: o.lastResult === 'started' || o.lastResult === 'skipped' ? o.lastResult : null,
+    lastNote: typeof o.lastNote === 'string' ? o.lastNote : null,
+  }
+}
+
+export function parseSchedules(raw: unknown): Schedule[] {
+  return Array.isArray(raw) ? raw.map(parseSchedule).filter((t): t is Schedule => t !== null) : []
+}
+
+const DAY_NAMES = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+
+/** "Every day at 07:00", "Weekdays at 08:30", "Mon, Wed at 18:00", "Once, Dec 24 at 09:30". */
+export function describeSpec(spec: ScheduleSpec): string {
+  if ('date' in spec) {
+    const [y, m, d] = spec.date.split('-').map(Number)
+    const day = new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-CA', { month: 'short', day: 'numeric', timeZone: 'UTC' })
+    return `Once, ${day} at ${spec.at}`
+  }
+  const days = [...spec.days].sort()
+  const when =
+    days.length === 7
+      ? 'Every day'
+      : days.join() === '0,1,2,3,4'
+        ? 'Weekdays'
+        : days.join() === '5,6'
+          ? 'Weekends'
+          : days.map((d) => DAY_NAMES[d]).join(', ')
+  return `${when} at ${spec.at}`
 }

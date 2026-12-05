@@ -1,24 +1,28 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { BridgeConnection } from './px4Bridge'
-import type { HistoryRun, RoutePlan, SavedRoute } from './routeLibrary'
+import type { HistoryRun, RoutePlan, SavedRoute, Schedule } from './routeLibrary'
 
 /** How often the lists refresh while the card is open (routes finish, others save). */
 const REFRESH_MS = 10_000
 
 /**
- * Saved routes and the route history, from the bridge: fetched when the card opens and
- * every REFRESH_MS while it's open (another pilot may save one; routes finish).
+ * Saved routes, scheduled routes and the route history, from the bridge: fetched when the
+ * card opens and every REFRESH_MS while it's open (another pilot may save one; routes finish).
  */
 export function useRouteLibrary(connection: BridgeConnection, open: boolean, connected: boolean) {
   const [saved, setSaved] = useState<SavedRoute[]>([])
   const [runs, setRuns] = useState<HistoryRun[]>([])
+  const [schedules, setSchedules] = useState<Schedule[]>([])
+  const [timeZone, setTimeZone] = useState('America/Toronto')
   const [error, setError] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
     try {
-      const [t, h] = await Promise.all([connection.savedRoutes(), connection.history()])
+      const [t, h, sc] = await Promise.all([connection.savedRoutes(), connection.history(), connection.schedules()])
       setSaved(t)
       setRuns(h)
+      setSchedules(sc.schedules)
+      setTimeZone(sc.timeZone)
       setError(null)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -54,5 +58,30 @@ export function useRouteLibrary(connection: BridgeConnection, open: boolean, con
     [connection, refresh],
   )
 
-  return { saved, runs, error, refresh, save, remove }
+  const pauseSchedule = useCallback(
+    async (id: number, paused: boolean) => {
+      await connection.pauseSchedule(id, paused)
+      await refresh()
+    },
+    [connection, refresh],
+  )
+
+  const runSchedule = useCallback(
+    async (id: number) => {
+      const r = await connection.runSchedule(id)
+      await refresh()
+      return r
+    },
+    [connection, refresh],
+  )
+
+  const removeSchedule = useCallback(
+    async (id: number) => {
+      await connection.deleteSchedule(id)
+      await refresh()
+    },
+    [connection, refresh],
+  )
+
+  return { saved, runs, schedules, timeZone, error, refresh, save, remove, pauseSchedule, runSchedule, removeSchedule }
 }

@@ -198,6 +198,8 @@ class Drone:
         # The route's plan and pilot (for the history; kept while it waits to start).
         self.route_plan: dict | None = None
         self.route_user = ""
+        # The schedule that started it ({"id", "name"}), or None.
+        self.route_schedule: dict | None = None
         # The open history row while a route flies: {"id", "last": (lat, lon), "distance"}.
         self.run: dict | None = None
         # The route's checked points (for other routes' conflict checks), and the last fly-to.
@@ -556,7 +558,12 @@ class Drone:
 
     async def forget_route(self) -> None:
         """Clears the route's mission, so PX4's Return goes straight home again (on the ground: PX4 still says Mission)."""
-        self.close_run("stopped", "landed")
+        r = self.route
+        if r and r["state"] in ROUTE_ACTIVE and r["current"] >= r["total"] - 1:
+            # Landed on its last point (its landing): done, even if PX4's last progress report hasn't come yet.
+            self.close_run("done")
+        else:
+            self.close_run("stopped", "landed")
         self.route = None
         self.route_points = None
         try:
@@ -592,11 +599,12 @@ class Drone:
             other_id, at_s = conflict
             raise TrafficConflict(self.hub.drones[other_id].name, other_id, at_s, traffic.earliest_start(tl, others))
 
-    async def fly_route(self, msg: dict, user: str) -> None:
+    async def fly_route(self, msg: dict, user: str, schedule: dict | None = None) -> None:
         """
         Checks the route against the other drones (unless "ignoreTraffic"), then uploads it as
         a mission and starts it, arming first from the ground; with "waitS", starts it that
-        much later instead. "plan" (plans.py) is what the history keeps.
+        much later instead. "plan" (plans.py) is what the history keeps; `schedule`
+        ({"id", "name"}) the schedule that started it.
         """
         s = self.s
         points = route.parse_points(msg.get("points"), {"lat": s["lat"], "lon": s["lon"], "inAir": s["inAir"]}, self.hub.config["ceilingM"])
@@ -607,7 +615,7 @@ class Drone:
         if msg.get("ignoreTraffic") is not True:  # the flight home mustn't be refused (the in-flight guard still applies)
             self.check_traffic(points, float(wait))
         route_id = str(msg.get("routeId") or "")
-        self.route_plan, self.route_user = plan, user
+        self.route_plan, self.route_user, self.route_schedule = plan, user, schedule
         if wait > 0:
             self.route = {"id": route_id, "current": 0, "total": len(points), "state": "waiting"}
             self.route_points = points
@@ -631,6 +639,12 @@ class Drone:
             self.log.warning("Waiting route not started: %s", e)
             self.hub.broadcast_notice(self.id, f"The route didn't start: {e}")
             self.hub.broadcast_status()
+            if self.route_schedule:  # a scheduled run that never started: skipped, in the history
+                try:
+                    self.hub.store.skipped_run(self.id, self.name, self.route_user, self.route_plan or {}, self.s["battery"],
+                                               self.route_schedule, f"it couldn't start after waiting: {e}")
+                except Exception as err:  # noqa: BLE001
+                    self.log.warning("Couldn't record the skipped run: %s", err)
 
     async def start_route(self, points: list[dict], route_id: str, plan: dict, user: str) -> None:
         a = self.px4.action
@@ -663,7 +677,7 @@ class Drone:
         """A route started: its history row (still open: how it went comes later)."""
         self.close_run("stopped", "another route replaced it")
         try:
-            run_id = self.hub.store.start_run(self.id, self.name, user, plan, self.s["battery"])
+            run_id = self.hub.store.start_run(self.id, self.name, user, plan, self.s["battery"], self.route_schedule)
         except Exception as e:  # noqa: BLE001 - flying matters more than the record
             self.log.warning("Couldn't record the route in the history: %s", e)
             return
@@ -684,6 +698,30 @@ class Drone:
             self.hub.store.finish_run(run["id"], result, run["distance"], self.s["battery"], note)
         except Exception as e:  # noqa: BLE001
             self.log.warning("Couldn't finish the route's history entry: %s", e)
+
+    def preflight_state(self, start: dict, battery_needed: float, controller: str | None) -> dict:
+        """What schedule.preflight checks before a scheduled route from `start` (its take-off point)."""
+        r = self.route
+        busy = None
+        if r and r["state"] in ROUTE_ACTIVE:
+            busy = "another route was flying"
+        elif r and r["state"] == "waiting":
+            busy = "another route was waiting to start"
+        elif self.offboard_active:
+            busy = "it was being flown with the keyboard"
+        s = self.s
+        return {
+            "px4": self.px4_connected and self.have_position,
+            "resetting": self.resetting,
+            "inAir": s["inAir"],
+            "armed": s["armed"],
+            "busy": busy,
+            "controller": controller,
+            "at": (s["lat"], s["lon"]),
+            "start": (start["lat"], start["lon"]),
+            "battery": s["battery"],
+            "batteryNeeded": battery_needed,
+        }
 
     async def watch_flight_mode(self) -> None:
         async for mode in self.px4.telemetry.flight_mode():

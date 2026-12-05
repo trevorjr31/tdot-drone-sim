@@ -4,6 +4,7 @@ Tests for store.py and users.py, on a throwaway SQLite file.
   docker run --rm --entrypoint python tdot/px4-bridge:dev -m unittest store_test -v
 """
 
+import datetime
 import io
 import os
 import sqlite3
@@ -13,6 +14,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
+import schedule
 import store
 import users
 
@@ -153,6 +155,68 @@ class TemplateTest(unittest.TestCase):
         for bad in ("", "   ", "x" * 61, None):
             with self.assertRaises(store.StoreError):
                 self.store.save_template(bad, PLAN, "ann")
+
+
+class ScheduleTest(unittest.TestCase):
+    def setUp(self):
+        self.store = store.Store(":memory:")
+        self.points = [{"lat": 43.65, "lon": -79.38, "relAltM": 30, "action": "takeoff"}, {"lat": 43.651, "lon": -79.38, "relAltM": 30}]
+
+    def test_add_run_skip_pause_delete(self):
+        sc = self.store.add_schedule(" Morning  check ", 2, PLAN, self.points, 0.4, {"at": "09:00", "days": [0, 1, 2, 3, 4, 5, 6]}, "ann")
+        self.assertEqual((sc["name"], sc["droneId"], sc["batteryNeeded"], sc["enabled"], sc["createdBy"]), ("Morning check", 2, 0.4, True, "ann"))
+        self.assertGreater(sc["nextAt"], time.time() * 1000)
+        self.assertEqual(self.store.schedule_points(sc["id"]), self.points)
+        due = sc["nextAt"] / 1000
+        self.assertEqual(self.store.due_schedules(due - 1), [])
+        self.assertEqual([x["id"] for x in self.store.due_schedules(due)], [sc["id"]])
+        # Skipped: in the history with why, and on to tomorrow.
+        self.store.skipped_run(2, "Drone 2", "ann", PLAN, 0.3, {"id": sc["id"], "name": sc["name"]}, "not enough battery")
+        self.store.schedule_ran(sc["id"], due, "skipped", "not enough battery", due + 1)
+        (run,) = self.store.runs()
+        self.assertEqual((run["result"], run["note"], run["scheduleId"], run["scheduleName"]), ("skipped", "not enough battery", sc["id"], "Morning check"))
+        after = self.store.schedule(sc["id"])
+        self.assertEqual((after["lastResult"], after["lastNote"], after["lastAt"]), ("skipped", "not enough battery", int(due * 1000)))
+        self.assertAlmostEqual(after["nextAt"] / 1000 - due, 86400, delta=3600)  # a clock change can make it 23 or 25 h
+        # Paused: never due; resumed: due at the next 09:00.
+        self.assertFalse(self.store.set_schedule_enabled(sc["id"], False)["enabled"])
+        self.assertEqual(self.store.due_schedules(after["nextAt"] / 1000 + 1), [])
+        self.assertTrue(self.store.set_schedule_enabled(sc["id"], True)["enabled"])
+        self.store.delete_schedule(sc["id"])
+        self.assertEqual(self.store.schedules(), [])
+        with self.assertRaises(store.StoreError):
+            self.store.delete_schedule(sc["id"])
+
+    def test_a_one_off_finishes_and_a_past_one_is_refused(self):
+        tomorrow = (datetime.datetime.now(schedule.TZ) + datetime.timedelta(days=1)).date().isoformat()
+        sc = self.store.add_schedule("Once", 1, PLAN, self.points, 0.3, {"at": "12:00", "date": tomorrow}, "ann")
+        due = sc["nextAt"] / 1000
+        run_id = self.store.start_run(1, "Drone 1", "ann", PLAN, 1.0, {"id": sc["id"], "name": "Once"})
+        self.store.schedule_ran(sc["id"], due, "started", None, due)
+        after = self.store.schedule(sc["id"])
+        self.assertEqual((after["nextAt"], after["enabled"], after["lastResult"]), (None, False, "started"))
+        self.assertEqual(self.store.runs()[0]["id"], run_id)
+        with self.assertRaisesRegex(store.StoreError, "passed"):
+            self.store.set_schedule_enabled(sc["id"], True)
+        with self.assertRaisesRegex(store.StoreError, "passed"):
+            self.store.add_schedule("Past", 1, PLAN, self.points, 0.3, {"at": "12:00", "date": "2020-01-01"}, "ann")
+
+
+class UpgradeTest(unittest.TestCase):
+    def test_version_2_history_survives(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "tdot.db")
+            db = sqlite3.connect(path, isolation_level=None)
+            for n in range(2):
+                db.executescript(f"BEGIN; {store.MIGRATIONS[n]}; PRAGMA user_version = {n + 1}; COMMIT;")
+            db.execute(
+                "INSERT INTO runs (drone_id, drone_name, user, kind, plan, started_at, result) VALUES (1, 'Drone 1', 'ann', 'route', '{}', 1, 'done')"
+            )
+            db.close()
+            s = store.Store(path)
+            (run,) = s.runs()
+            self.assertEqual((run["user"], run["result"], run["scheduleId"]), ("ann", "done", None))
+            s.close()
 
 
 class UsersCommandTest(unittest.TestCase):

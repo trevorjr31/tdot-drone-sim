@@ -4,7 +4,8 @@ log in (nothing before logging in, a wrong password, a viewer can't fly, logging
 with the session token), check every configured drone reports (each at its own home), take
 control of one (nothing before that), check the City of Toronto geofence is loaded, fly a planned route as a PX4 mission (take
 off, a stop, a hover, a pause, a circle point, land; then find it in the history and save,
-replace and delete it as a saved route), take off, fly forward with keyboard-style
+replace and delete it as a saved route), schedule a route and fly it now (skipped with
+too little battery, then flown; both in the history), take off, fly forward with keyboard-style
 velocity messages, let go (hover, then PX4 Hold), fly to a point, climb into the 120 m
 ceiling (PX4 must switch to Return), crash (motors cut: it must fall and disarm), and
 reset (PX4 restarts: back on the ground at home, geofence uploaded again).
@@ -165,7 +166,15 @@ async def check_login() -> str:
         ack = await recv_type(ws, "ack")
         if ack["ok"] or "viewer" not in ack["error"]:
             sys.exit(f"FAIL: a viewer saved a route: {ack}")
-        print(f"Login: refused before login and with a wrong password; {VIEWER} can watch and read the history, but not fly or save")
+        await ws.send(json.dumps({"type": "command", "id": "v5", "action": "schedules"}))
+        ack = await recv_type(ws, "ack")
+        if not ack["ok"] or not isinstance(ack.get("schedules"), list) or not ack.get("timeZone"):
+            sys.exit(f"FAIL: a viewer should see the schedules: {ack}")
+        await ws.send(json.dumps({"type": "command", "id": "v6", "action": "runSchedule", "scheduleId": 1}))
+        ack = await recv_type(ws, "ack")
+        if ack["ok"] or "viewer" not in ack["error"]:
+            sys.exit(f"FAIL: a viewer flew a schedule: {ack}")
+        print(f"Login: refused before login and with a wrong password; {VIEWER} can watch and read the history and schedules, but not fly, save or schedule")
     async with connect(BRIDGE_URL) as ws:
         pilot = await login(ws, type="login", username=PILOT, password=PASSWORD)
         if not pilot["ok"] or not pilot.get("token"):
@@ -313,6 +322,57 @@ async def main():
         if any(t["id"] == saved["id"] for t in (await c.command("templates"))["templates"]):
             sys.exit("FAIL: the saved route wasn't deleted")
         print("Saved routes: saved, name clash refused, replaced, listed, deleted")
+        await asyncio.sleep(3)
+
+        # Schedules: a route from where the drone is now (take off, 30 m north, land: away from the
+        # other drones' homes, which the first route landed 40 m north of), every day.
+        # Flown now by hand: refused by the checks with too little battery (a skip, in the
+        # history), then flown; a past one-off is refused; pause, delete.
+        here = (c.state["lat"], c.state["lon"])
+        north = (here[0] + 30 / 110_574, here[1])
+        sched_points = [
+            {"lat": here[0], "lon": here[1], "relAltM": 15, "action": "takeoff"},
+            {"lat": north[0], "lon": north[1], "relAltM": 15, "action": "land"},
+        ]
+        sched_plan = {"kind": "route", "stops": [{"lat": north[0], "lon": north[1], "label": "North"}], "ending": "land", "altM": 15}
+        daily = {"at": "03:00", "days": [0, 1, 2, 3, 4, 5, 6]}
+        await c.command("scheduleRoute", expect_refusal=True, name="past", plan=sched_plan, points=sched_points, batteryNeeded=0.3,
+                        spec={"at": "03:00", "date": "2020-01-01"})
+        await c.command("scheduleRoute", expect_refusal=True, name="elsewhere", plan=sched_plan, points=sched_points[1:], batteryNeeded=0.3, spec=daily)
+        greedy = (await c.command("scheduleRoute", name=f"e2e greedy {uuid.uuid4().hex[:6]}", plan=sched_plan, points=sched_points,
+                                  batteryNeeded=1.0, spec=daily))["schedule"]
+        ran = await c.command("runSchedule", scheduleId=greedy["id"])
+        if ran["result"] != "skipped" or "battery" not in (ran["note"] or ""):
+            sys.exit(f"FAIL: a schedule needing more battery than there is should be skipped: {ran}")
+        run = (await c.command("history", droneId=DRONE_ID, limit=1))["runs"][0]
+        if run["result"] != "skipped" or run["scheduleName"] != greedy["name"]:
+            sys.exit(f"FAIL: the skipped run isn't in the history: {run}")
+        print(f"Schedule: skipped by hand ({ran['note']}), in the history")
+        sched = (await c.command("scheduleRoute", name=f"e2e {uuid.uuid4().hex[:6]}", plan=sched_plan, points=sched_points,
+                                 batteryNeeded=0.3, spec=daily))["schedule"]
+        if not sched["enabled"] or not sched["nextAt"]:
+            sys.exit(f"FAIL: the schedule has no next run: {sched}")
+        ran = await c.command("runSchedule", scheduleId=sched["id"])
+        if ran["result"] != "started":
+            sys.exit(f"FAIL: the schedule didn't start: {ran}")
+        await c.until(lambda: c.state["inAir"], 30, "scheduled route take-off")
+        await c.until(lambda: not c.state["inAir"], 120, "scheduled route landing")
+        landed = distance_m(*north, c.state["lat"], c.state["lon"])
+        run = (await c.command("history", droneId=DRONE_ID, limit=1))["runs"][0]
+        if run["result"] != "done" or run["scheduleName"] != sched["name"] or landed > ARRIVAL_RADIUS_M:
+            sys.exit(f"FAIL: the scheduled route ({landed:.1f} m from its end): {run}")
+        listed = {x["id"]: x for x in (await c.command("schedules"))["schedules"]}
+        if listed[sched["id"]]["lastResult"] != "started" or listed[sched["id"]]["nextAt"] != sched["nextAt"]:
+            sys.exit(f"FAIL: flying it by hand should keep the next time: {listed[sched['id']]}")
+        paused = (await c.command("pauseSchedule", scheduleId=sched["id"], paused=True))["schedule"]
+        if paused["enabled"]:
+            sys.exit(f"FAIL: the schedule wasn't paused: {paused}")
+        for x in (sched, greedy):
+            await c.command("deleteSchedule", scheduleId=x["id"])
+        if any(x["id"] in (sched["id"], greedy["id"]) for x in (await c.command("schedules"))["schedules"]):
+            sys.exit("FAIL: the schedules weren't deleted")
+        print(f"Schedule: flown by hand, landed {landed:.1f} m from its end, in the history; paused, deleted")
+        await c.until(lambda: c.route is None, 10, "scheduled route cleared after landing")
         await asyncio.sleep(3)
 
         await c.command("takeoff", altitudeM=TAKEOFF_ALT_M)

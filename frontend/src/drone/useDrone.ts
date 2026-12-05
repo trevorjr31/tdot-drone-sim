@@ -15,7 +15,7 @@ import {
   type Px4CommandParams,
 } from './px4Bridge'
 import type { CrashSite } from './crash'
-import type { RoutePlan } from './routeLibrary'
+import type { RoutePlan, ScheduleSpec } from './routeLibrary'
 import { useCollisions } from './useCollisions'
 import { loadMassingIndex, loadMassingTile, loadPlaces } from '../data/torontoData'
 import { namedPlace, nearestPlaces } from '../places/nearby'
@@ -41,6 +41,7 @@ import {
   stepStop,
   withReturn,
   type BatteryCheck,
+  type MissionItem,
   type RouteEnding,
   type RouteEstimate,
   type RouteStart,
@@ -209,6 +210,18 @@ export type StartOptions = {
   raiseToSafe?: boolean
   /** Meets another drone's route: wait the time the bridge suggests instead of asking. */
   autoWait?: boolean
+}
+
+/** A planned route as PX4 mission points, checked (see buildRoute). */
+type BuiltRoute = {
+  altM: number
+  path: FlyToTarget[]
+  plan: { steps: RouteStep[]; stops: FlyToTarget[] }
+  returnFrom: number
+  items: MissionItem[]
+  stepOf: ReturnType<typeof missionItems>['stepOf']
+  record: RoutePlan
+  batteryNeeded: number | null
 }
 
 /** A route described in words: asking Claude, its questions, a problem, or the route it made. */
@@ -662,6 +675,71 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
    * changes happen straight up or down, never on the way (see routePlan.ts): each leg is
    * flown at a height that clears every building on it.
    */
+  /**
+   * The planned route as PX4 mission points, checked from where the drone is now (`s`):
+   * clear of the buildings at `chosenAltM` (or higher, with raiseToSafe), not landing on a
+   * roof, with enough battery for it and the way home after. `batteryNeeded`: the battery it
+   * needs to start (the route, the way home and the reserve; null without building data).
+   */
+  const buildRoute = useCallback(
+    async (s: HudInfo['state'], chosenAltM: number, opts: StartOptions = {}): Promise<BuiltRoute | { error: string }> => {
+      if (!routeStops.length) return { error: 'No route planned.' }
+      let altM = chosenAltM
+      const config = simConfigRef.current
+      const start = { lat: s.lat, lon: s.lon, relAltM: s.relAltM, inAir: inAirRef.current }
+      let legMinSafe = routeStops.map(() => 0)
+      let path = routeStops
+      let batteryNeeded: number | null = null
+      const check = routeSafety ? await checkRoute(routeSafety, s, routeStops, config.ceilingM).catch(() => null) : null
+      if (check?.status === 'done') {
+        // Planned in the background (a fleet plan): no planner to pick a height, so go
+        // high enough for the destination.
+        if (opts.raiseToSafe) altM = Math.max(altM, Math.ceil(check.destMinSafeRelAltM))
+        const problem = routeProblem(check, altM, config.ceilingM)
+        if (problem) {
+          return {
+            error:
+              problem.kind === 'ceiling'
+                ? `This route needs ${problem.needM} m to clear the buildings on the way, above the ${config.ceilingM} m ceiling.`
+                : `Too low for the destination: it needs at least ${problem.needM} m.`,
+          }
+        }
+        legMinSafe = check.legMinSafeM
+        path = check.path
+        if (routeEnding === 'land' && check.landOn) {
+          return { error: `It would land on the roof of ${check.landOn.name ?? 'a building'} (${check.landOn.heightM} m): choose another last stop, or another ending.` }
+        }
+        // Enough battery for the route and the flight home after it?
+        const steps = routeSteps(start, path, legMinSafe, altM, routeEnding)
+        const b = batteryFor(estimateRoute(start, steps, config), path, check, altM, s, config)
+        batteryNeeded = Math.min(1, b.now - b.atHome + b.reserve)
+        if (!b.ok) {
+          return { error: `Not enough battery: this route and the flight home would leave ${pct(b.atHome)}, under the ${pct(b.reserve)} reserve.` }
+        }
+      }
+      let plan = { steps: routeSteps(start, path, legMinSafe, altM, routeEnding), stops: path }
+      let returnFrom = plan.steps.length
+      if (routeEnding === 'return') {
+        // The way home from the last stop is part of the mission (as the Return button flies it).
+        const home: FlyToTarget = { lat: s.home.lat, lon: s.home.lon, label: 'Home' }
+        const homePath = check?.status === 'done' ? check.homePath : [home]
+        if (!homePath) return { error: 'No way home round the buildings from the last stop: choose another ending.' }
+        const homeLegs = check?.status === 'done' ? check.homeLegMinSafeM : [0]
+        const last = path[path.length - 1]
+        const from = { lat: last.lat, lon: last.lon, relAltM: endHeight(plan.steps, altM), inAir: true }
+        const back = returnSteps(from, homePath, homeLegs, RETURN_MIN_ALT_M, config.afterReturn === 'land')
+        const joined = withReturn(plan.steps, path, back, homePath)
+        plan = joined
+        returnFrom = joined.returnFrom
+      }
+      const { items, stepOf } = missionItems(start, plan.steps)
+      // What the history keeps (and "Fly again" loads): the plan, not the mission points.
+      const record: RoutePlan = { kind: 'route', stops: routeStops, ending: routeEnding, altM, text: compose.state === 'done' ? compose.text : null }
+      return { altM, path, plan, returnFrom, items, stepOf, record, batteryNeeded }
+    },
+    [routeStops, routeSafety, routeEnding, compose],
+  )
+
   const startRoute = useCallback(
     async (chosenAltM: number, opts: StartOptions = {}): Promise<StartResult> => {
       const s = stateRef.current
@@ -676,60 +754,11 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
         await returnHomeRef.current()
         return { ok: true, waitS: null }
       }
-      if (!routeStops.length) return fail('No route planned.')
-      let altM = chosenAltM
       // Recheck from exactly where the drone is now.
-      const config = simConfigRef.current
-      const start = { lat: s.lat, lon: s.lon, relAltM: s.relAltM, inAir: inAirRef.current }
-      let legMinSafe = routeStops.map(() => 0)
-      let path = routeStops
-      const check = routeSafety ? await checkRoute(routeSafety, s, routeStops, config.ceilingM).catch(() => null) : null
-      {
-        if (check?.status === 'done') {
-          // Planned in the background (a fleet plan): no planner to pick a height, so go
-          // high enough for the destination.
-          if (opts.raiseToSafe) altM = Math.max(altM, Math.ceil(check.destMinSafeRelAltM))
-          const problem = routeProblem(check, altM, config.ceilingM)
-          if (problem) {
-            return fail(
-              problem.kind === 'ceiling'
-                ? `This route needs ${problem.needM} m to clear the buildings on the way, above the ${config.ceilingM} m ceiling.`
-                : `Too low for the destination: it needs at least ${problem.needM} m.`)
-          }
-          legMinSafe = check.legMinSafeM
-          path = check.path
-          // Enough battery for the route and the flight home after it?
-          if (routeEnding === 'land' && check.landOn) {
-            return fail(`It would land on the roof of ${check.landOn.name ?? 'a building'} (${check.landOn.heightM} m): choose another last stop, or another ending.`)
-          }
-          const steps = routeSteps(start, path, legMinSafe, altM, routeEnding)
-          const b = batteryFor(estimateRoute(start, steps, config), path, check, altM, s, config)
-          if (!b.ok) {
-            return fail(
-              `Not enough battery: this route and the flight home would leave ${pct(b.atHome)}, under the ${pct(b.reserve)} reserve.`)
-          }
-        }
-      }
-      let plan = { steps: routeSteps(start, path, legMinSafe, altM, routeEnding), stops: path }
-      let returnFrom = plan.steps.length
-      if (routeEnding === 'return') {
-        // The way home from the last stop is part of the mission (as the Return button flies it).
-        const home: FlyToTarget = { lat: s.home.lat, lon: s.home.lon, label: 'Home' }
-        const homePath = check?.status === 'done' ? check.homePath : [home]
-        if (!homePath) {
-          return fail('No way home round the buildings from the last stop: choose another ending.')
-        }
-        const homeLegs = check?.status === 'done' ? check.homeLegMinSafeM : [0]
-        const last = path[path.length - 1]
-        const from = { lat: last.lat, lon: last.lon, relAltM: endHeight(plan.steps, altM), inAir: true }
-        const back = returnSteps(from, homePath, homeLegs, RETURN_MIN_ALT_M, config.afterReturn === 'land')
-        const joined = withReturn(plan.steps, path, back, homePath)
-        plan = joined
-        returnFrom = joined.returnFrom
-      }
-      const { items, stepOf } = missionItems(start, plan.steps)
-      // What the history keeps (and "Fly again" loads): the plan, not the mission points.
-      const record: RoutePlan = { kind: 'route', stops: routeStops, ending: routeEnding, altM, text: compose.state === 'done' ? compose.text : null }
+      const built = await buildRoute(s, chosenAltM, opts)
+      if ('error' in built) return fail(built.error)
+      const { altM, path, plan, returnFrom, items, stepOf, record } = built
+      const start = { inAir: inAirRef.current }
       const fly = async (waitS?: number): Promise<StartResult> => {
         const id = crypto.randomUUID()
         if (!(await px4Command('flyRoute', { points: items, routeId: id, waitS, plan: record }))) {
@@ -751,7 +780,24 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
       }
       return fly()
     },
-    [routeStops, routeSafety, updateRun, routeEnding, px4Command, droneView, px4, compose],
+    [buildRoute, updateRun, routeEnding, px4Command, droneView, px4],
+  )
+
+  /**
+   * Schedule the planned route (the bridge flies it at the times in `spec`), from where the
+   * drone is on the ground now: the bridge checks it's there, and has the battery, before each run.
+   */
+  const scheduleRoute = useCallback(
+    async (name: string, spec: ScheduleSpec, chosenAltM: number) => {
+      const s = stateRef.current
+      if (!s) throw new Error('Waiting for the drone’s position.')
+      if (inAirRef.current) throw new Error('Land first: a scheduled route starts from where the drone is on the ground.')
+      const built = await buildRoute(s, chosenAltM)
+      if ('error' in built) throw new Error(built.error)
+      if (built.batteryNeeded === null) throw new Error('The building data isn’t loaded yet, so the route can’t be checked: try again in a moment.')
+      return px4.scheduleRoute({ name, plan: built.record, points: built.items, batteryNeeded: built.batteryNeeded, spec })
+    },
+    [buildRoute, px4],
   )
 
   /** Leave the autopilot: the drone holds where it is and the manual controls take over. */
@@ -1108,7 +1154,13 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
     /** Keeping clear of another drone right now (for the drone picker). */
     traffic,
     /** Saved routes and the history (App's route library). */
-    library: { loadPlan, plannedRoute, autopilot },
+    library: {
+      loadPlan,
+      plannedRoute,
+      autopilot,
+      /** Schedule the planned route at the planner's height (rejects with why it can't be). */
+      schedule: (name: string, spec: ScheduleSpec) => scheduleRoute(name, spec, planAltM),
+    },
     /** For a plan for several drones (App's fleet plan). */
     fleet: {
       /** Load this drone's steps into its planner. */

@@ -63,6 +63,9 @@ function App() {
         : drone.library.autopilot
           ? `${viewedName} is flying a route: take over first.`
           : null
+  const scheduleBlocked = drone.hud?.state.inAir
+    ? `Land ${viewedName} first: a scheduled route takes off from where it is on the ground.`
+    : null
 
   // The search box lives in the drone card's Plan a route step: a chosen place is marked
   // on the map and becomes the route's destination.
@@ -164,14 +167,26 @@ function App() {
           onToggle={() => setLibraryOpen((o) => !o)}
           saved={library.saved}
           runs={library.runs}
+          schedules={library.schedules}
+          timeZone={library.timeZone}
           error={library.error}
           droneName={viewedName}
           loadBlocked={loadBlocked}
           onLoad={(plan, from) => drone.library.loadPlan(plan, from)}
           planned={drone.library.plannedRoute}
+          scheduleBlocked={scheduleBlocked}
           canEdit={fleet.auth.user?.role === 'pilot'}
           onSave={library.save}
           onDelete={library.remove}
+          onSchedule={async (name, spec) => {
+            const s = await drone.library.schedule(name, spec)
+            await library.refresh()
+            return s
+          }}
+          onPauseSchedule={library.pauseSchedule}
+          onRunSchedule={library.runSchedule}
+          onDeleteSchedule={library.removeSchedule}
+          droneNameOf={(id) => fleet.drones.find((d) => d.id === id)?.name ?? `Drone ${id}`}
         />
       </aside>
       <SettingsMenu>
