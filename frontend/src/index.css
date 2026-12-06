@@ -1340,17 +1340,35 @@ body,
 
 /* --- Drone picker -------------------------------------------------------- */
 
-.drone-picker {
+/* The drone tiles, a drone being added, then "+": whatever doesn't fit goes on the next line. */
+.drone-row {
   display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
   gap: 6px;
-  width: 340px;
-  max-width: calc(100vw - 24px);
+  width: max-content;
+  /* Clear of the Missions and Settings buttons (top right). */
+  max-width: calc(100vw - 112px);
+  pointer-events: none; /* map drags go through the gaps */
+}
+
+.drone-row > * {
+  pointer-events: auto;
+}
+
+/* A tile per drone (shrinking alike when the row is short of room), then "+". */
+.drone-picker {
+  display: grid;
+  grid-template-columns: repeat(var(--tiles, 1), minmax(0, 168px));
+  gap: 6px;
+  width: max-content;
+  /* With "+": 340 px in all, as the drone card's column. */
+  flex: 0 1 auto;
+  max-width: min(298px, calc(100vw - 112px));
 }
 
 .drone-picker__item {
   display: flex;
-  /* About half the sidebar each; three (and the +) share it, shrinking to fit. */
-  flex: 0 1 150px;
   flex-direction: column;
   gap: 2px;
   min-width: 0;
@@ -1438,12 +1456,93 @@ body,
   font-weight: 600;
 }
 
-/* Adding a drone: picking its home on the map. */
-.home-picker {
+/* Adding a drone: its own tile in the picker, where "+" was (dot in the new drone's colour). */
+.drone-panel__status.is-new .drone-panel__dot {
+  background: var(--drone-colour);
+}
+
+.drone-picker__item--new {
+  /* After "+" where it fits; else on its own line, as wide as the row. */
+  box-sizing: border-box;
+  flex: 1 0 auto;
+  width: 210px;
+  gap: 6px;
+  cursor: default;
+}
+
+.drone-picker__item--new:hover {
+  background: var(--panel-bg);
+}
+
+.new-drone__options {
   display: flex;
+  gap: 6px;
+}
+
+.new-drone__option {
+  display: flex;
+  flex: 1 1 0;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px 12px;
+  gap: 1px;
+  min-width: 0;
+  padding: 6px 7px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.new-drone__option:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.new-drone__option:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.new-drone__option span {
+  color: var(--panel-muted);
+  font-size: 10px;
+}
+
+.new-drone__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.new-drone__text {
+  color: var(--panel-muted);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.new-drone__text strong {
+  color: var(--panel-text);
+}
+
+.new-drone__text.is-bad {
+  color: #ff8a8a;
+}
+
+.new-drone__cancel {
+  align-self: flex-start;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--panel-muted);
+  font: 11px system-ui, sans-serif;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.new-drone__cancel:hover:not(:disabled) {
+  color: var(--panel-text);
 }
 
 .fleet-plan__summary {
@@ -1738,9 +1837,6 @@ body,
 
 /* --- Drones on and off ("Add a drone") --------------------------------------- */
 
-.add-drone {
-  position: relative;
-}
 
 .add-drone--tile {
   display: flex;
@@ -1766,78 +1862,9 @@ body,
 }
 
 .add-drone__tile:hover,
-.add-drone__tile[aria-expanded='true'] {
+.add-drone__tile[aria-pressed='true'] {
   color: var(--panel-text);
   border-style: solid;
-}
-
-.add-drone__menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  z-index: 20;
-  display: flex;
-  width: 260px;
-  flex-direction: column;
-  gap: 4px;
-  padding: 8px;
-}
-
-.add-drone--button .add-drone__menu {
-  right: auto;
-  left: 0;
-}
-
-.add-drone__title {
-  padding: 0 4px 2px;
-  color: var(--panel-muted);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-}
-
-.add-drone__option {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 7px 8px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.04);
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-.add-drone__option:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.1);
-}
-
-.add-drone__option:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.add-drone__option > span:last-child {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  font-size: 11px;
-}
-
-.add-drone__option strong {
-  font-size: 13px;
-}
-
-.add-drone__swatch {
-  flex: none;
-  width: 10px;
-  height: 10px;
-  margin-top: 3px;
-  border: 1px solid rgba(255, 255, 255, 0.3);
-  border-radius: 50%;
 }
 
 .drone-list {

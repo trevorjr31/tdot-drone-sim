@@ -90,9 +90,19 @@ export function CesiumViewer({
   onDroneViewsRef.current = onDroneViews
   const droneViews = useRef<{ id: number; view: DroneView }[]>([])
 
-  // Only the drone being viewed drives the camera.
+  // Only the drone being viewed drives the camera. With none (e.g. picking a new drone's
+  // home), the camera is free: drag pans, and zoom and tilt work as on any map.
   useEffect(() => {
     for (const { id, view } of droneViews.current) view.setFollow(id === activeDroneId)
+    const viewer = handles.current.viewer
+    if (!viewer || viewer.isDestroyed()) return
+    const free = activeDroneId === undefined
+    const controller = viewer.scene.screenSpaceCameraController
+    controller.enableTranslate = free
+    controller.enableLook = free
+    // Following, zoom steps scale with the distance to the drone (DroneView); free, Cesium's own.
+    controller.minimumPickingTerrainHeight = free ? 150000 : 0
+    controller.minimumPickingTerrainDistanceWithInertia = free ? 4000 : 0
   }, [activeDroneId])
 
   // Apply toggles whenever they change.

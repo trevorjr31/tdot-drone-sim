@@ -8,7 +8,7 @@ import { SimSettings } from './components/SimSettings'
 import { LayerList } from './components/LayerList'
 import { SettingsMenu, SettingsSection, TopMenu, TopMenus } from './components/SettingsMenu'
 import { AddDrone } from './components/AddDrone'
-import { HomePicker, type HomePick } from './components/HomePicker'
+import { NewDroneTile, type HomePick } from './components/HomePicker'
 import { TORONTO_GEOID_OFFSET_M } from './config'
 import { BottomDock, type DockTab } from './components/BottomDock'
 import { SMALL_SCREEN, useMediaQuery } from './hooks/useMediaQuery'
@@ -106,13 +106,12 @@ function App() {
     },
     [mapApi, buildingNear],
   )
-  const addDrone = useCallback(
-    async (id: number) => {
-      const d = fleet.all.find((x) => x.id === id)
-      void pickHome(id, d?.name ?? `Drone ${id}`)
-    },
-    [fleet.all, pickHome],
-  )
+  // "+" turns into the next drone's tile in the picker: its type first, then its home.
+  const nextOff = offDrones[0]
+  const startAdding = () => {
+    if (!nextOff || homePick) return
+    setHomePick({ id: nextOff.id, name: nextOff.name, phase: 'type', home: null, problem: null, error: null })
+  }
   const confirmHome = async () => {
     const h = homePick
     if (!h?.home) return
@@ -131,8 +130,20 @@ function App() {
     mapApi?.clearPin()
     setHomePick(null)
   }
+  const backToType = () => {
+    mapApi?.cancelPickLocation()
+    mapApi?.clearPin()
+    setHomePick((h) => h && { ...h, phase: 'type', home: null, problem: null, error: null })
+  }
   const homeCard = homePick && (
-    <HomePicker pick={homePick} onAdd={() => void confirmHome()} onPickAgain={() => void pickHome(homePick.id, homePick.name)} onCancel={cancelHome} />
+    <NewDroneTile
+      pick={homePick}
+      onSimulation={() => void pickHome(homePick.id, homePick.name)}
+      onAdd={() => void confirmHome()}
+      onPickAgain={() => void pickHome(homePick.id, homePick.name)}
+      onBack={backToType}
+      onCancel={cancelHome}
+    />
   )
   const onIds = fleet.drones.map((d) => d.id).join()
   useEffect(() => {
@@ -301,7 +312,8 @@ function App() {
           onLayerStatus={onLayerStatus}
           onMapReady={setMapApi}
           droneSources={links}
-          activeDroneId={selectedId}
+          // Picking a new drone's home: no drone holds the camera, so the map can be roamed.
+          activeDroneId={homePick && homePick.phase !== 'type' ? undefined : selectedId}
           onDroneViews={setDroneViews}
         />
       )}
@@ -324,11 +336,11 @@ function App() {
             })}
             selectedId={selectedId}
             onSelect={fleet.select}
+            adding={homeCard}
           >
-            {canFly && <AddDrone variant="tile" off={offDrones} onAdd={addDrone} />}
+            {canFly && nextOff && !homePick && <AddDrone variant="tile" active={false} onStart={startAdding} />}
           </DronePicker>
         )}
-        {!small && homeCard}
         {!small && fleetCard}
         {!small && dronePanel}
       </aside>
@@ -445,7 +457,7 @@ function App() {
               </ul>
               {canFly && offDrones.length > 0 && (
                 <div className="drone-list__add">
-                  <AddDrone variant="button" off={offDrones} onAdd={addDrone} />
+                  <AddDrone variant="button" active={!!homePick} onStart={startAdding} />
                 </div>
               )}
             </SettingsSection>
@@ -510,7 +522,6 @@ function App() {
           onTab={setDockTab}
           drone={
             <>
-              {homeCard}
               {fleetCard}
               {dronePanel}
             </>

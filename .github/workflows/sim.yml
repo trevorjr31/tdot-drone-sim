@@ -57,7 +57,7 @@ jobs:
           cache-to: type=gha,scope=px4-bridge,mode=max,ignore-error=true
 
       - name: Bridge unit tests (routes in words with a fake Claude client, route points, users and logins)
-        run: docker run --rm --entrypoint python tdot/px4-bridge:dev -m unittest compose_test plans_test route_test schedule_test store_test traffic_test -v
+        run: docker run --rm --entrypoint python tdot/px4-bridge:dev -m unittest compose_test plans_test route_test schedule_test seed_test store_test traffic_test -v
 
       # The bridge uploads the City of Toronto boundary to PX4 as a geofence; generate just that file.
       - uses: actions/setup-node@v7

@@ -41,7 +41,7 @@ jobs:
           tags: tdot/px4-bridge:test
           load: true
           cache-from: type=gha,scope=px4-bridge
-      - run: docker run --rm --entrypoint python tdot/px4-bridge:test -m unittest compose_test plans_test route_test schedule_test store_test traffic_test
+      - run: docker run --rm --entrypoint python tdot/px4-bridge:test -m unittest compose_test plans_test route_test schedule_test seed_test store_test traffic_test
 
   images:
     name: Build and push images

@@ -542,6 +542,15 @@ The app runs on a VPS behind Caddy (HTTPS), deployed from `main` by GitHub Actio
 (`.github/workflows/deploy.yml`), which won't restart the drones while one is flying. Server
 setup, secrets, keys, backups and restoring: [deploy/README.md](deploy/README.md).
 
+Adding someone to the live site, on the server (`ssh ovh`):
+
+```bash
+cd /srv/tdot && sudo -u deploy docker compose exec bridge python users.py add NAME --role pilot
+```
+
+It asks for the password; `--role viewer` for someone who only watches. The other user
+commands (list, passwd, role, logout, remove): [deploy/README.md](deploy/README.md#3-deploying).
+
 ## CI
 
 GitHub Actions ([.github/workflows](.github/workflows)):

@@ -152,14 +152,24 @@ until every drone that's on is connected to its PX4 again.
 The flight tests (`sim.yml`, PX4 flying through the bridge) run on their own when the sim
 changes; they take long enough that the deploy doesn't wait for them.
 
-**First deploy**: run the workflow by hand once the server and secrets are set up. Then add
-the first pilot:
+**First deploy**: run the workflow by hand once the server and secrets are set up, then add
+the first pilot (below).
+
+**Users**: on the server (`ssh ovh`), from `/srv/tdot`. Run them as `deploy`: `.env` is only
+readable by deploy, and compose needs it. Each asks for anything secret itself, so passwords
+never end up in your shell history.
 
 ```bash
-cd /srv/tdot && docker compose exec bridge python users.py add <name> --role pilot
+cd /srv/tdot
+sudo -u deploy docker compose exec bridge python users.py add NAME --role pilot   # or --role viewer; asks for the password twice
+sudo -u deploy docker compose exec bridge python users.py list
+sudo -u deploy docker compose exec bridge python users.py passwd NAME             # new password; signs them out
+sudo -u deploy docker compose exec bridge python users.py role NAME viewer        # pilot or viewer
+sudo -u deploy docker compose exec bridge python users.py logout NAME             # ends their sessions
+sudo -u deploy docker compose exec bridge python users.py remove NAME
 ```
 
-(`users.py list`, `passwd`, `role`, `logout`, `remove`: see `sim/bridge/users.py`.)
+Pilots fly and change settings; viewers watch. Changes reach open apps within 5 seconds.
 
 **Rolling back**: images are kept for a week, so on the server
 `./remote-deploy.sh <an earlier commit>` puts that one back (its app files stay as they are;
