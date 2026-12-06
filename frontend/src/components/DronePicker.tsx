@@ -15,8 +15,6 @@ export type DronePickerItem = {
   mine: boolean
   /** Keeping clear of another drone: giving way (climbing) or stopped for it. */
   traffic: { with: number; action: 'climbing' | 'holding' } | null
-  /** "Landed" on a roof (simulated: holding just above it). */
-  onRoof: boolean
 }
 
 type Props = {
@@ -69,5 +67,5 @@ function stateText(d: DronePickerItem): string {
   if (d.status !== 'connected') return d.status === 'px4-offline' ? 'PX4 not running' : 'Offline'
   const battery = d.battery === null ? '' : ` · ${Math.round(d.battery * 100)}%`
   if (d.traffic) return `${d.traffic.action === 'climbing' ? 'Giving way' : 'Stopped'}${battery}`
-  return `${d.onRoof ? 'On a roof' : d.inAir ? (d.flightMode ?? 'Flying') : 'Landed'}${battery}`
+  return `${d.inAir ? (d.flightMode ?? 'Flying') : 'Landed'}${battery}`
 }

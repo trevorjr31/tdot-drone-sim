@@ -8,6 +8,8 @@ import { SimSettings } from './components/SimSettings'
 import { LayerList } from './components/LayerList'
 import { SettingsMenu, SettingsSection, TopMenu, TopMenus } from './components/SettingsMenu'
 import { AddDrone } from './components/AddDrone'
+import { BottomDock, type DockTab } from './components/BottomDock'
+import { SMALL_SCREEN, useMediaQuery } from './hooks/useMediaQuery'
 import { DronePicker } from './components/DronePicker'
 import { FleetPlan } from './components/FleetPlan'
 import { RouteLibrary } from './components/RouteLibrary'
@@ -40,6 +42,8 @@ function App() {
 
   // One connection to the bridge; a useDrone per drone slot (each keeps its own planning and
   // flight state while another is viewed). The panel, HUD and keyboard follow the viewed one.
+  const small = useMediaQuery(SMALL_SCREEN)
+  const [dockTab, setDockTab] = useState<DockTab>('drone')
   const fleet = useFleet()
   const [droneViews, setDroneViews] = useState<DroneView[]>([])
   // A route described in words for several drones: each drone's part in its own planner.
@@ -125,6 +129,47 @@ function App() {
   // A missing data file affects all City layers the same way; show it once.
   const dataError = layerStatus.neighbourhoods?.status === 'error' ? layerStatus.neighbourhoods.message : undefined
 
+  // The drone card (with a mission card for several drones above it), the readouts: in the
+  // sidebar and bottom right, or on small screens one at a time in a dock along the bottom.
+  const fleetCard = fleetPlan.plan && (
+    <FleetPlan
+      plan={fleetPlan.plan}
+      items={fleetPlan.plan.droneIds.map((id) => {
+        const slot = slots[id - 1]
+        const p = slot.panel.px4
+        return {
+          id,
+          name: p.name,
+          compose: p.compose,
+          stops: p.routeStops.length,
+          estimate: p.routeEstimate,
+          inAir: slot.panel.inAir,
+          controller: slot.controller,
+          mine: slot.mine,
+          result: fleetPlan.plan?.results[id],
+        }
+      })}
+      timeZone={library.timeZone}
+      canEdit={canFly}
+      onSelect={fleet.select}
+      onStartAll={() => void fleetPlan.startAll()}
+      onSchedule={async (name, spec) => {
+        const s = await fleetPlan.scheduleAll(name, spec)
+        await library.refresh()
+        return s
+      }}
+      onSave={async (name) => {
+        const m = fleetPlan.mission()
+        if (typeof m === 'string') throw new Error(m)
+        return library.save(name, m)
+      }}
+      onCancel={fleetPlan.cancel}
+      onClose={fleetPlan.close}
+    />
+  )
+  const dronePanel = <DronePanel {...drone.panel} routeSearch={<SearchBox api={searchApi} />} />
+  const hudProps = { info: drone.hud, collision: drone.collision, battery: drone.battery }
+
   return (
     <>
       <CesiumViewer
@@ -151,7 +196,6 @@ function App() {
                 controller: slot.controller,
                 mine: slot.mine,
                 traffic: slot.traffic,
-                onRoof: slot.onRoof !== null,
               }
             })}
             selectedId={selectedId}
@@ -160,48 +204,12 @@ function App() {
             {canFly && <AddDrone variant="tile" off={offDrones} onAdd={addDrone} />}
           </DronePicker>
         )}
-        {fleetPlan.plan && (
-          <FleetPlan
-            plan={fleetPlan.plan}
-            items={fleetPlan.plan.droneIds.map((id) => {
-              const slot = slots[id - 1]
-              const p = slot.panel.px4
-              return {
-                id,
-                name: p.name,
-                compose: p.compose,
-                stops: p.routeStops.length,
-                estimate: p.routeEstimate,
-                inAir: slot.panel.inAir,
-                controller: slot.controller,
-                mine: slot.mine,
-                result: fleetPlan.plan?.results[id],
-              }
-            })}
-            timeZone={library.timeZone}
-            canEdit={canFly}
-            onSelect={fleet.select}
-            onStartAll={() => void fleetPlan.startAll()}
-            onSchedule={async (name, spec) => {
-              const s = await fleetPlan.scheduleAll(name, spec)
-              await library.refresh()
-              return s
-            }}
-            onSave={async (name) => {
-              const m = fleetPlan.mission()
-              if (typeof m === 'string') throw new Error(m)
-              return library.save(name, m)
-            }}
-            onCancel={fleetPlan.cancel}
-            onClose={fleetPlan.close}
-          />
-        )}
-        <DronePanel {...drone.panel} routeSearch={<SearchBox api={searchApi} />} />
+        {!small && fleetCard}
+        {!small && dronePanel}
       </aside>
       <TopMenus>
         <TopMenu
           label="Missions"
-          text="Missions"
           open={libraryOpen}
           onOpenChange={setLibraryOpen}
           menuClassName="missions-menu"
@@ -361,7 +369,22 @@ function App() {
           </p>
         </SettingsMenu>
       </TopMenus>
-      <DroneHud info={drone.hud} collision={drone.collision} battery={drone.battery} showReadouts={hudVisible} onRoof={drone.onRoof !== null} />
+      {small ? (
+        <BottomDock
+          tab={dockTab}
+          onTab={setDockTab}
+          drone={
+            <>
+              {fleetCard}
+              {dronePanel}
+            </>
+          }
+          stats={<DroneHud {...hudProps} docked />}
+          alerts={<DroneHud {...hudProps} docked showReadouts={false} />}
+        />
+      ) : (
+        <DroneHud {...hudProps} showReadouts={hudVisible} />
+      )}
       {tilesStatus?.state === 'loading' && <div className="banner banner-info">Loading 3D Toronto…</div>}
       {tilesStatus?.state === 'error' && (
         <div className="banner">

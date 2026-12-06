@@ -45,7 +45,6 @@ describe('route library', () => {
     const labels = (r: ReturnType<typeof run>) => runTags(r).map((t) => t.label)
     expect(labels(run({ result: 'done' }))).toEqual([])
     expect(labels(run({ result: 'skipped', note: 'not enough battery', scheduleName: 'Morning' }))).toEqual(['Scheduled', 'Skipped'])
-    expect(labels(run({ result: 'done', note: 'landed on the roof of City Hall (simulated)' }))).toEqual(['Roof landing'])
     expect(labels(run({ result: 'done' }, { source: { kind: 'saved', name: 'Loop' } }))).toEqual(['Flown again'])
     expect(runTags(run({}, { source: { kind: 'saved', name: 'Loop' } }))[0].title).toBe('Loaded from the saved mission “Loop”')
     expect(labels(run({ kind: 'return' }, { kind: 'return', stops: [] }))).toEqual(['Flight home'])

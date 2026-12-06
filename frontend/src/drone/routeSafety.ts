@@ -13,6 +13,8 @@ import { findDetour } from './detour'
 export const ROUTE_CORRIDOR_M = 15
 /** Required height above the highest building on the route, metres. */
 export const ROUTE_CLEARANCE_M = 10
+/** A landing spot must be this far from every building (sideways), metres. */
+export const LANDING_CLEARANCE_M = 10
 
 const M_PER_DEG_LAT = 110_574
 const mPerDegLon = (lat: number) => 111_320 * Math.cos((lat * Math.PI) / 180)
@@ -55,6 +57,47 @@ export function highestOnRoute(buildings: Iterable<Building>, from: LatLon, to: 
       highest = b
   }
   return highest
+}
+
+/**
+ * The building nearest a landing spot, if one is closer than `clearM` (sideways, to its
+ * footprint's edge; 0 inside it), and how far it is. Null when the spot is clear (pure).
+ */
+export function landingObstacle(
+  buildings: Iterable<Building>,
+  at: LatLon,
+  clearM = LANDING_CLEARANCE_M,
+): { building: Building; distanceM: number } | null {
+  const kx = mPerDegLon(at.lat)
+  const padLon = clearM / kx
+  const padLat = clearM / M_PER_DEG_LAT
+  let best: { building: Building; distanceM: number } | null = null
+  for (const b of buildings) {
+    const [w, s, e, n] = b.bbox
+    if (e < at.lon - padLon || w > at.lon + padLon || n < at.lat - padLat || s > at.lat + padLat) continue
+    let d = 0
+    if (!footprintContains(b, at.lon, at.lat)) {
+      d = Infinity
+      for (const ring of [b.outer, ...b.holes]) {
+        for (let i = 0; i < ring.length; i++) {
+          const [lon1, lat1] = ring[i]
+          const [lon2, lat2] = ring[(i + 1) % ring.length]
+          d = Math.min(d, distToSegment(0, 0, (lon1 - at.lon) * kx, (lat1 - at.lat) * M_PER_DEG_LAT, (lon2 - at.lon) * kx, (lat2 - at.lat) * M_PER_DEG_LAT))
+        }
+      }
+    }
+    if (d < clearM && (!best || d < best.distanceM || (d === best.distanceM && b.roofM > best.building.roofM))) best = { building: b, distanceM: d }
+  }
+  return best
+}
+
+/** Distance from (px,py) to the segment (ax,ay)–(bx,by), all in metres. */
+function distToSegment(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const dx = bx - ax
+  const dy = by - ay
+  const len2 = dx * dx + dy * dy
+  const t = len2 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2)) : 0
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy))
 }
 
 /** True if any footprint edge comes within `corridorM` of the segment (0,0) → (bx,by), or crosses it. */
@@ -164,6 +207,12 @@ export class RouteSafety {
     const here = sets.flat().filter((b) => footprintContains(b, at.lon, at.lat))
     const tallest = here.reduce<Building | null>((t, b) => (!t || b.roofM > t.roofM ? b : t), null)
     return tallest ? { name: buildingName(tallest), heightM: Math.round(tallest.roofM - tallest.groundM), roofM: tallest.roofM } : null
+  }
+
+  /** The nearest building closer than LANDING_CLEARANCE_M to a landing spot (see landingObstacle), or null. */
+  async landingObstacle(at: LatLon): Promise<{ building: Building; distanceM: number } | null> {
+    const sets = await Promise.all(tilesOnRoute(this.index, at, at, LANDING_CLEARANCE_M).map((k) => this.tile(k)))
+    return landingObstacle(sets.flat(), at)
   }
 
   /**

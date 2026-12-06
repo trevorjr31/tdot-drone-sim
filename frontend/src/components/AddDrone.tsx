@@ -7,7 +7,7 @@ type Props = {
   off: DroneInfo[]
   /** Turns one on; rejects with the bridge's reason. */
   onAdd: (id: number) => Promise<unknown>
-  /** Drawn as a tile at the end of the drone picker, or as a button (Settings). */
+  /** Drawn as a small "+" at the end of the drone picker, or as a button (Settings). */
   variant: 'tile' | 'button'
 }
 
@@ -54,18 +54,16 @@ export function AddDrone({ off, onAdd, variant }: Props) {
     <div className={`add-drone add-drone--${variant}`} ref={rootRef}>
       <button
         type="button"
-        className={variant === 'tile' ? 'drone-picker__item add-drone__tile' : 'btn btn--small'}
+        className={variant === 'tile' ? 'add-drone__tile' : 'btn btn--small'}
         aria-expanded={open}
+        aria-label={variant === 'tile' ? 'Add a drone' : undefined}
         onClick={() => setOpen((o) => !o)}
         title="Add a drone"
       >
         {variant === 'tile' ? (
-          <>
-            <span className="add-drone__plus" aria-hidden>
-              +
-            </span>
-            <span>Add a drone</span>
-          </>
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden>
+            <path fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" d="M12 5v14M5 12h14" />
+          </svg>
         ) : (
           'Add a drone…'
         )}

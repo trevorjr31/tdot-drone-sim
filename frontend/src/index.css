@@ -673,22 +673,6 @@ body,
   font-size: 12px;
 }
 
-.drone-panel__roof {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 193, 7, 0.4);
-  background: rgba(255, 193, 7, 0.12);
-  font-size: 12px;
-  line-height: 1.4;
-}
-
-.drone-panel__roof-note {
-  opacity: 0.85;
-}
-
 .btn--small {
   flex: 0 0 auto;
   padding: 4px 10px;
@@ -1699,21 +1683,29 @@ body,
 
 .add-drone--tile {
   display: flex;
-  flex: 1;
-  min-width: 0;
+  flex: 0 0 auto;
 }
 
+/* Just a "+": square, as tall as the drone tiles. */
 .add-drone__tile {
-  align-items: center;
-  justify-content: center;
-  border-style: dashed;
-  border-top: 1px dashed var(--panel-border);
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 100%;
+  min-height: 36px;
+  padding: 0;
+  border: 1px dashed var(--panel-border);
+  border-radius: 8px;
+  background: var(--panel-bg);
   color: var(--panel-muted);
+  cursor: pointer;
+  backdrop-filter: blur(12px);
 }
 
-.add-drone__plus {
-  font-size: 18px;
-  line-height: 1;
+.add-drone__tile:hover,
+.add-drone__tile[aria-expanded='true'] {
+  color: var(--panel-text);
+  border-style: solid;
 }
 
 .add-drone__menu {
@@ -1893,4 +1885,83 @@ body,
 
 .map-label--place {
   font-size: 14px;
+}
+
+/* --- Small screens: the drone card and the readouts share a dock at the bottom ---------- */
+
+.dock {
+  position: absolute;
+  right: 12px;
+  bottom: 30px; /* clear of Cesium's credits */
+  left: 12px;
+  z-index: 10;
+  display: flex;
+  max-height: 58vh;
+  max-height: 58dvh;
+  flex-direction: column;
+  gap: 6px;
+  pointer-events: none; /* map drags pass through the gaps */
+}
+
+.dock > * {
+  pointer-events: auto;
+}
+
+.dock__tabs {
+  align-self: center;
+  width: 220px;
+  background: var(--panel-bg);
+  backdrop-filter: blur(6px);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+}
+
+.dock__body {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.dock__body > * {
+  pointer-events: auto;
+}
+
+/* The cards fill the dock's width; the drone card scrolls inside what's left of it. */
+.dock .layer-panel,
+.dock .hud {
+  width: auto;
+  max-width: none;
+}
+
+.dock .drone-panel {
+  min-height: 0;
+  max-height: none;
+  flex: 0 1 auto;
+}
+
+.hud--docked {
+  position: static;
+}
+
+@media (max-width: 640px) {
+  /* The picker along the top, clear of the Missions and Settings buttons on the right. */
+  .sidebar {
+    right: 104px;
+    width: auto;
+    max-width: none;
+  }
+  .drone-picker {
+    width: 100%;
+    max-width: none;
+  }
+  /* The menus from the top-right buttons fit the screen. */
+  .settings__menu,
+  .missions-menu {
+    max-width: calc(100vw - 24px);
+  }
+  /* Cesium's info box (a clicked neighbourhood) below the top bar, not under it. */
+  .cesium-viewer-infoBoxContainer .cesium-infoBox {
+    top: 72px;
+  }
 }

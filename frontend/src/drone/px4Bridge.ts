@@ -80,8 +80,6 @@ export type Px4CommandParams = {
   plan?: RoutePlan
   /** flyRoute: start it this many seconds from now (to let another drone pass). */
   waitS?: number
-  /** flyRoute: it ends by "landing" on this roof (simulated: it holds just above it). */
-  roof?: Roof | null
   /** flyRoute: the multi-drone mission it's part of (the history keeps the parts together). */
   group?: { id: string; name: string | null; size: number; part: number }
   /**
@@ -197,22 +195,12 @@ type BridgeDrone = {
   /** Turned on (an older bridge doesn't say: all on). */
   enabled?: boolean
   traffic?: unknown
-  roof?: unknown
-}
-
-/** A building's roof a route lands on (simulated: the drone holds just above it). */
-export type Roof = { name: string | null; heightM: number }
-
-function parseRoof(raw: unknown): Roof | null {
-  if (!raw || typeof raw !== 'object') return null
-  const o = raw as Record<string, unknown>
-  return typeof o.heightM === 'number' ? { name: typeof o.name === 'string' ? o.name : null, heightM: o.heightM } : null
 }
 
 /** A drone the bridge knows about: id and name. */
 /** A drone the bridge has. `enabled`: turned on ("Add a drone"); one that's off is hidden. */
 /** One part of a multi-drone mission, built from its drone's position (to schedule it). */
-export type MissionPartRoute = { droneId: number; points: MissionItem[]; batteryNeeded: number; roof: Roof | null; offsetS: number }
+export type MissionPartRoute = { droneId: number; points: MissionItem[]; batteryNeeded: number; offsetS: number }
 
 export type DroneInfo = { id: number; name: string; enabled: boolean }
 
@@ -486,7 +474,6 @@ export class BridgeConnection {
     points: MissionItem[]
     batteryNeeded: number
     spec: ScheduleSpec
-    roof: Roof | null
   }): Promise<Schedule> {
     const ack = await this.send('scheduleRoute', p, COMMAND_TIMEOUT_MS, 'No reply from the bridge')
     const s = parseSchedule(ack.schedule)
@@ -692,8 +679,6 @@ export class DroneLink implements DroneSource {
   private readonly routeListeners = new Listeners<BridgeRoute | null>()
   private readonly controllerListeners = new Listeners<string | null>()
   private readonly trafficListeners = new Listeners<DroneTraffic | null>()
-  private readonly roofListeners = new Listeners<Roof | null>()
-  private _roof: Roof | null = null
   private readonly noticeListeners = new Listeners<string>()
 
   constructor(conn: BridgeConnection, id: number) {
@@ -747,11 +732,6 @@ export class DroneLink implements DroneSource {
     return this._info?.controller ?? null
   }
 
-  /** "Landed" on a roof (simulated: holding just above it, after a route that ended there), or null. */
-  get roof() {
-    return this._roof
-  }
-
   /** Keeping clear of another drone right now (the bridge's in-flight guard), or null. */
   get traffic() {
     return this._traffic
@@ -796,7 +776,7 @@ export class DroneLink implements DroneSource {
     return this.conn.composeRoute(text, context)
   }
   /** Schedule a route for this drone (see BridgeConnection.scheduleRoute). */
-  scheduleRoute(p: { name: string; plan: RoutePlan; points: MissionItem[]; batteryNeeded: number; spec: ScheduleSpec; roof: Roof | null }) {
+  scheduleRoute(p: { name: string; plan: RoutePlan; points: MissionItem[]; batteryNeeded: number; spec: ScheduleSpec }) {
     return this.conn.scheduleRoute({ ...p, droneId: this.id })
   }
 
@@ -814,9 +794,6 @@ export class DroneLink implements DroneSource {
   }
   onTraffic(listener: (t: DroneTraffic | null) => void) {
     return this.trafficListeners.add(listener)
-  }
-  onRoof(listener: (r: Roof | null) => void) {
-    return this.roofListeners.add(listener)
   }
   /** Problems the bridge reports outside a command reply (e.g. keyboard flying refused). */
   onNotice(listener: (message: string) => void) {
@@ -857,11 +834,6 @@ export class DroneLink implements DroneSource {
     if (JSON.stringify(traffic) !== JSON.stringify(this._traffic)) {
       this._traffic = traffic
       this.trafficListeners.emit(traffic)
-    }
-    const roof = parseRoof(info?.roof)
-    if (JSON.stringify(roof) !== JSON.stringify(this._roof)) {
-      this._roof = roof
-      this.roofListeners.emit(roof)
     }
     if (this.controller !== controller) this.controllerListeners.emit(this.controller)
     this.refreshStatus()

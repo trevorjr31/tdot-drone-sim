@@ -2,10 +2,11 @@ import { useEffect, useState, type ReactNode } from 'react'
 import type { FlyToTarget } from '../drone/droneView'
 import { formatMinutes, type BatteryInfo } from '../drone/battery'
 import type { SimConfig } from '../drone/simConfig'
-import type { BridgeStatus, GeofenceStatus, Px4Command, Px4CommandParams, Roof } from '../drone/px4Bridge'
-import { formatDistance, formatDuration, ROOF_HOVER_M, ROUTE_MAX_STOPS, type RouteEnding, type RouteEstimate } from '../drone/routePlan'
+import type { BridgeStatus, GeofenceStatus, Px4Command, Px4CommandParams } from '../drone/px4Bridge'
+import { formatDistance, formatDuration, ROUTE_MAX_STOPS, type RouteEnding, type RouteEstimate } from '../drone/routePlan'
 import {
   crossingAltM,
+  landingWarning,
   routeProblem,
   type ComposeStatus,
   type Mission,
@@ -45,8 +46,6 @@ type Props = {
     onStartLater: () => void
     /** Keeping clear of another drone right now (the bridge's in-flight guard). */
     traffic: { action: 'climbing' | 'holding'; droneName: string } | null
-    /** "Landed" on a roof (simulated: holding just above it), or null. */
-    onRoof: Roof | null
     onCommand: (action: Px4Command, params?: Px4CommandParams) => void
 
     // Pre-flight
@@ -186,16 +185,6 @@ export function DronePanel(props: Props) {
               {p.traffic.action === 'climbing'
                 ? `Giving way to ${p.traffic.droneName}: stepping out of its way, then carrying on.`
                 : `Stopped for ${p.traffic.droneName}: carrying on once it has passed.`}
-            </div>
-          )}
-          {p.onRoof && (
-            <div className="drone-panel__roof" role="status">
-              <strong>Landed on the roof of {p.onRoof.name ?? 'a building'}</strong> ({p.onRoof.heightM} m)
-              <span className="drone-panel__roof-note">
-                Simulated: PX4 can only land at ground level here, so it’s holding {ROOF_HOVER_M} m above the roof, motors
-                running. The battery drains as if it were idling on the ground. Any command, keyboard flying or a Return takes it
-                off the roof.
-              </span>
             </div>
           )}
           {body}
@@ -401,12 +390,11 @@ function RoutePlanner(
               </button>
             ))}
           </div>
-          {p.routeEnding === 'land' && p.routeCheck?.status === 'done' && p.routeCheck.landOn && (
-            <div className="drone-panel__check is-warn" role="note">
+          {p.routeEnding === 'land' && p.routeCheck?.status === 'done' && p.routeCheck.landingNear && (
+            <div className="drone-panel__check is-bad" role="alert">
               <span>
-                <strong>Roof landing (simulated):</strong> the last stop is on {p.routeCheck.landOn.name ?? 'a building'} (
-                {p.routeCheck.landOn.heightM} m). It stops {ROOF_HOVER_M} m above the roof and holds there, shown as landed: PX4
-                can only land at ground level here.
+                <strong>Can&rsquo;t land here.</strong> {landingWarning(p.routeCheck.landingNear)} Or end by hovering or coming
+                home.
               </span>
             </div>
           )}
@@ -419,7 +407,7 @@ function RoutePlanner(
             disabled={
               !p.ready ||
               p.busy !== null ||
-              routeBlocked(p.routeCheck, altM, p.ceilingM) ||
+              routeBlocked(p.routeCheck, altM, p.ceilingM, p.routeEnding) ||
               p.routeBattery?.ok === false
             }
             onClick={() => p.onStartRoute(altM)}
@@ -662,17 +650,11 @@ function Autopilot(p: Props['px4']) {
       {round}…
     </>
   ) : r.phase === 'descending' ? (
-    r.finalDescent && r.roof ? (
-      <>
-        Landing on the roof of <strong>{r.roof.name ?? 'a building'}</strong> (simulated: down to {ROOF_HOVER_M} m above it)…
-      </>
-    ) : r.finalDescent ? (
+    r.finalDescent ? (
       <>Descending to {h} over {stop}…</>
     ) : (
       <>Descending to {h}, then flying to {stop}…</>
     )
-  ) : p.onRoof ? (
-    <>Landed on the roof of {stop}</>
   ) : (
     <>Arrived at {stop}</>
   )
@@ -767,9 +749,9 @@ function tooHigh(c: RouteCheckInfo | null, ceilingM: number): boolean {
 }
 
 /** Whether the route's height is unsafe (or still being checked). */
-function routeBlocked(c: RouteCheckInfo | null, altM: number, ceilingM: number): boolean {
+function routeBlocked(c: RouteCheckInfo | null, altM: number, ceilingM: number, ending: RouteEnding): boolean {
   if (c?.status === 'checking') return true
-  return c?.status === 'done' && routeProblem(c, altM, ceilingM) !== null
+  return c?.status === 'done' && routeProblem(c, altM, ceilingM, ending) !== null
 }
 
 /** The buildings along the route vs the chosen height. */

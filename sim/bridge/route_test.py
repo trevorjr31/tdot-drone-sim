@@ -93,19 +93,5 @@ class MissionItemsTest(unittest.TestCase):
         self.assertTrue(math.isnan(items[0].speed_m_s))
 
 
-class RoofTest(unittest.TestCase):
-    def test_parse_roof(self):
-        hover_end = [{"lat": 43.65, "lon": -79.38, "relAltM": 30, "action": None}]
-        self.assertIsNone(route.parse_roof(None, hover_end))
-        self.assertEqual(route.parse_roof({"name": " City Hall ", "heightM": 99.4}, hover_end), {"name": "City Hall", "heightM": 99})
-        self.assertEqual(route.parse_roof({"heightM": 12}, hover_end), {"name": None, "heightM": 12})
-        for bad in ("roof", {"heightM": 0}, {"heightM": True}, {"name": "x"}):
-            with self.assertRaises(ValueError):
-                route.parse_roof(bad, hover_end)
-        # It ends above the roof, not by landing (PX4 would land at ground level, inside the building).
-        with self.assertRaises(ValueError):
-            route.parse_roof({"heightM": 20}, [{**hover_end[0], "action": "land"}])
-
-
 if __name__ == "__main__":
     unittest.main()

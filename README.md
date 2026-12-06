@@ -27,6 +27,11 @@ npm test                     # unit tests (Vitest)
 
 Requires Node 20.19+ (see [frontend/.nvmrc](frontend/.nvmrc)).
 
+On a phone (or a window under 640 px wide) the drone card moves to the bottom of the
+screen, where the flight readouts are, with a **Drone** / **Flight stats** switch: one
+or the other, not both. Warnings (a collision, a crash, over the height limit) still show
+above the drone card.
+
 ## Flight sim (PX4 SITL)
 
 Needs Docker Desktop. The image is built from Ubuntu 22.04 with PX4 v1.16.2, so it
@@ -70,14 +75,14 @@ disconnected for 30 s (a page reload keeps it). A pilot can control several dron
 A drone whose pilot is gone carries on with whatever PX4 is doing (a mission keeps going).
 The sim settings are shared by all three.
 
-In the app, the picker above the drone card switches which drone you're looking at: the
+In the app, the picker at the top switches which drone you're looking at: the
 camera, the card and the readouts follow it, and each drone keeps its own planning and
 flight state while you look at another. Each drone has its name floating over it, and its
 own colour (blue, orange, green) for its missions' paths and its dot in the picker and the
 history.
 
 **Drones on and off**: only Drone 1 is on to start with. A pilot adds another with **Add a
-drone** (the last tile in the picker, or Settings → Drones): **Simulation** turns on the
+drone** (the **+** at the end of the picker, or Settings → Drones): **Simulation** turns on the
 next simulated drone; **Real PX4** is shown but not available yet. **Turn off** (Settings →
 Drones, for a drone on the ground that nobody else is flying) hides it again: from the
 picker, the 3D view and what Claude is told. Drone 1 is always on. The setting is shared by
@@ -276,27 +281,15 @@ While a mission is loaded, PX4's own Return follows it backwards (its legs are c
 buildings); the usual return path replaces it once the mission is over, and landing clears
 it. See [sim/bridge/route.py](sim/bridge/route.py).
 
-### Roof landings (simulated)
+### Landing spots
 
-A mission can end by landing on a roof: choose **Land** under **At the end** with the last stop
-on a building. In the sim, PX4 can only land at ground level, and ground level under a
-building is inside it. So the mission flies in high enough to clear the building, comes down to
-4 m above the roof and holds there. 4 m keeps it clear of the crash check, which counts
-anything within 2.5 m of a roof as a hit. The planner says it's a simulated roof landing
-before take-off.
-
-Once it gets there, the drone counts as landed on that roof:
-
-- the drone panel says "Landed on the roof of …", with a note that it's simulated and
-  hovering, motors running;
-- the HUD shows "On roof", and the drone picker shows "On a roof";
-- the history records "Done: landed on the roof of … (simulated)";
-- the battery drains as if the drone were idling on the ground.
-
-Anything that moves it ends that: a command (a new mission, Return, Land, take over), keyboard
-flying, PX4 switching mode on its own (a low-battery Return, for example), a landing or a
-reset. A refused command doesn't count. Scheduled missions can end on a roof too. A drone left
-on a roof isn't where its next scheduled run starts, so that run is skipped.
+A mission that ends by landing (**Land** under **At the end**) must land at least 10 m from
+every building, measured sideways to the building's outline in the City's data. If the last
+stop is on a building or closer than that, the planner says so ("Can't land here: Old City
+Hall is only 6 m away. Choose a landing spot at least 10 m from any building") and the
+mission can't start until you move the stop or end it by hovering or coming home. The same
+check applies to saved, scheduled and multi-drone missions, and to missions described in words.
+See `landingObstacle` in [frontend/src/drone/routeSafety.ts](frontend/src/drone/routeSafety.ts).
 
 ### Missions in words (Claude)
 
@@ -357,7 +350,7 @@ missions fly, through the clock changes, and the checks before each one.)
 
 ### Mission history and saved missions
 
-The **Missions** menu (the button beside the settings gear) lists every mission flown, the
+The **Missions** menu (the route icon beside the settings gear) lists every mission flown, the
 missions saved by name and the scheduled ones, kept by the bridge in `tdot.db`, so everyone logged in sees the
 same lists.
 
@@ -366,7 +359,7 @@ same lists.
   (a dot in its colour), who flew it, its stops and how it ended ("Done", "Stopped: landed by
   the pilot", "Stopped: keyboard flying took over", "Interrupted" if the bridge restarted
   mid-mission), the distance flown and the battery used. Labels say how it came about:
-  **Scheduled**, **Skipped** (a schedule that couldn't start), **Roof landing**, **Flown
+  **Scheduled**, **Skipped** (a schedule that couldn't start), **Flown
   again** (loaded from a saved mission or the history) and **Flight home** (the Return
   button). The bridge opens a run when PX4 accepts a mission and closes it when the mission
   ends, however that happens; it sends the history a page at a time, each page starting
@@ -398,7 +391,7 @@ the schedules: when each flies next, how the last run went and the battery it ne
 
 The bridge has no building data to plan with, so the app works out the mission's PX4
 points when you schedule it, from where the drone is then, with the usual checks (buildings,
-ceiling, battery; a roof landing is simulated as above). The bridge keeps them and flies those. Before each run
+ceiling, battery, a clear landing spot). The bridge keeps them and flies those. Before each run
 it checks that:
 
 - PX4 is up and the drone isn't being reset;
@@ -462,8 +455,7 @@ right spot; a mission from the ground without a take-off is refused), checks the
 entry in the history (who, which drone, done, distance, battery) and saves, replaces,
 lists and deletes a saved mission (a viewer can read the history but not save), schedules a
 mission from where the drone is and flies it now (skipped with too little battery, then flown;
-both in the history), "lands" on a roof (it holds just above it, reported as on the roof
-until Land, which a refused command doesn't change), flies forward
+both in the history), flies forward
 with keyboard-style velocity messages, checks the hover and hand-back to Hold, flies to a
 point 60 m north, sets a return height and checks Return climbs to it before heading home,
 checks bad sim settings are refused and a good one is saved and reported,

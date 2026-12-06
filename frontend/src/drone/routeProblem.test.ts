@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { crossingAltM, routeProblem, type RouteCheckInfo } from './useDrone'
+import { crossingAltM, landingWarning, routeProblem, type RouteCheckInfo } from './useDrone'
 
 // The route crosses a building that needs 99 m; the destination itself needs 20 m.
 const check: Extract<RouteCheckInfo, { status: 'done' }> = {
@@ -14,7 +14,7 @@ const check: Extract<RouteCheckInfo, { status: 'done' }> = {
   homeLegMinSafeM: [99],
   path: [{ lat: 43.65, lon: -79.38, label: 'Destination' }],
   detours: [],
-  landOn: null,
+  landingNear: null,
 }
 
 describe('routeProblem', () => {
@@ -29,6 +29,16 @@ describe('routeProblem', () => {
 
   it('refuses routes that need more than the ceiling', () => {
     expect(routeProblem({ ...check, minSafeRelAltM: 140 }, 120)?.kind).toBe('ceiling')
+  })
+
+  it('refuses landing near a building, only when the route ends by landing', () => {
+    const near = { ...check, landingNear: { name: 'Podium', heightM: 8, distanceM: 6 } }
+    expect(routeProblem(near, 40, 120, 'land')).toEqual({ kind: 'landing', needM: 10 })
+    expect(routeProblem(near, 40, 120, 'hover')).toBeNull()
+    expect(routeProblem(near, 40, 120, 'return')).toBeNull()
+    expect(routeProblem(check, 40, 120, 'land')).toBeNull()
+    expect(landingWarning(near.landingNear)).toBe('It can’t land there: Podium is only 6 m away. Choose a landing spot at least 10 m from any building.')
+    expect(landingWarning({ ...near.landingNear, distanceM: 0 })).toMatch(/on the building/)
   })
 })
 

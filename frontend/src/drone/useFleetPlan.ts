@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { BridgeConnection, MissionPartRoute, Roof } from './px4Bridge'
+import type { BridgeConnection, MissionPartRoute } from './px4Bridge'
 import type { ComposePlan, ComposeStep } from './routeCompose'
 import { PART_LETTERS, type MultiPlan, type PlanSource, type RoutePlan, type Schedule, type ScheduleSpec } from './routeLibrary'
 import type { MissionItem } from './routePlan'
 import type { MissionGroup, StartResult } from './useDrone'
 
-type BuiltPart = { points: MissionItem[]; batteryNeeded: number; roof: Roof | null; plan: RoutePlan }
+type BuiltPart = { points: MissionItem[]; batteryNeeded: number; plan: RoutePlan }
 
 /** What the fleet plan needs from each drone's useDrone. */
 export type FleetSlot = {
@@ -111,7 +111,7 @@ export function useFleetPlan(connection: BridgeConnection | null) {
       if (!slot) return `Part ${PART_LETTERS[i]}: unknown drone`
       const b = await slot.fleet.build()
       if ('error' in b) return `Part ${PART_LETTERS[i]} (${slot.fleet.name}): ${b.error}`
-      parts.push({ droneId: id, points: b.points, batteryNeeded: b.batteryNeeded, roof: b.roof, offsetS: offsets[i] ?? 0 })
+      parts.push({ droneId: id, points: b.points, batteryNeeded: b.batteryNeeded, offsetS: offsets[i] ?? 0 })
     }
     return parts
   }, [])

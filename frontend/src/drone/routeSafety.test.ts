@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { FeatureCollection, MassingIndex, MassingProps, Position } from '../data/torontoData'
 import { MASSING_GRID } from '../data/massingGrid'
 import { buildingsFromTile } from './collision'
-import { highestOnRoute, RouteSafety, tilesOnRoute } from './routeSafety'
+import { highestOnRoute, landingObstacle, RouteSafety, tilesOnRoute } from './routeSafety'
 
 const LAT = 43.6525
 const LON = -79.3832
@@ -72,5 +72,28 @@ describe('tilesOnRoute / RouteSafety', () => {
     expect(check.highest?.roofM).toBe(170)
     expect(check.minSafeRelAltM).toBe(88) // 170 - 92 + 10
     expect((await safety.check(at(0, 100), at(400, 100), 92)).minSafeRelAltM).toBe(0)
+  })
+})
+
+describe('landing clearance', () => {
+  // The building at (200, 0) is a 20 m square: its west edge is 190 m east of the origin.
+  it('finds a building closer than 10 m to the landing spot, and how far it is', () => {
+    const near = landingObstacle(buildings, at(184, 0))
+    expect(near?.building.roofM).toBe(130) // 90 + 40
+    expect(near?.distanceM).toBeCloseTo(6, 0)
+  })
+
+  it('counts a spot on a building as 0 m away', () => {
+    expect(landingObstacle(buildings, at(200, 0))?.distanceM).toBe(0)
+  })
+
+  it('passes a spot 10 m or more from every building', () => {
+    expect(landingObstacle(buildings, at(178, 0))).toBeNull()
+    expect(landingObstacle(buildings, at(0, 0))).toBeNull()
+  })
+
+  it('measures to the nearest edge, not the nearest corner', () => {
+    // 5 m north of the middle of the (200, 22) building's north edge (y = 32): its corners are ~11 m away.
+    expect(landingObstacle(buildings, at(200, 37))?.distanceM).toBeCloseTo(5, 0)
   })
 })

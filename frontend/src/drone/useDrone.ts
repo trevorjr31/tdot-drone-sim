@@ -13,7 +13,6 @@ import {
   type DroneTraffic,
   type Px4Command,
   type Px4CommandParams,
-  type Roof,
 } from './px4Bridge'
 import type { CrashSite } from './crash'
 import type { PlanSource, RoutePlan, ScheduleSpec } from './routeLibrary'
@@ -22,7 +21,7 @@ import { loadMassingIndex, loadMassingTile, loadPlaces } from '../data/torontoDa
 import { namedPlace, nearestPlaces } from '../places/nearby'
 import { bendCircles, compilePlan, type ComposeLookups, type ComposePlan, type ComposeStep } from './routeCompose'
 import { buildingName, type Building } from './collision'
-import { RouteSafety, type LatLon, type RouteCheck } from './routeSafety'
+import { LANDING_CLEARANCE_M, RouteSafety, type LatLon, type RouteCheck } from './routeSafety'
 import { pathLengthM } from './detour'
 import { distanceM } from '../places/geo'
 import {
@@ -32,7 +31,6 @@ import {
   formatLatLon,
   planPreview,
   remainingPreview,
-  ROOF_HOVER_M,
   ROUTE_HEIGHT_TOLERANCE_M,
   ROUTE_MAX_STOPS,
   routeSteps,
@@ -84,25 +82,36 @@ export type RouteCheckInfo =
       /** Legs that go round buildings: the tallest one in the way, and how much longer it is. */
       detours: { around: { name: string | null; heightM: number } | null; extraM: number }[]
       /**
-       * The building right under the last stop, if any: a route ending by landing lands on its
-       * roof (simulated, see ROOF_HOVER_M). roofRelM: its roof above home.
+       * The nearest building closer than LANDING_CLEARANCE_M to the last stop (0 m: on it), if
+       * any: a route can't end by landing there (see routeProblem).
        */
-      landOn: { name: string | null; heightM: number; roofRelM: number } | null
+      landingNear: { name: string | null; heightM: number; distanceM: number } | null
     }
 
 /**
  * Why a route ending at `altM` can't be flown, or null if it can. The autopilot picks
- * its own crossing height (see crossingAltM), so only two things block a route: it
- * needs more than the ceiling, or `altM` is too low for the destination itself.
+ * its own crossing height (see crossingAltM), so only three things block a route: it
+ * needs more than the ceiling, `altM` is too low for the destination itself, or it ends by
+ * landing less than LANDING_CLEARANCE_M from a building (needM: the clearance it needs).
  */
 export function routeProblem(
   c: Extract<RouteCheckInfo, { status: 'done' }>,
   altM: number,
   ceilingM: number = DEFAULT_SIM_CONFIG.ceilingM,
-): { kind: 'ceiling' | 'destination'; needM: number } | null {
+  ending: RouteEnding = 'hover',
+): { kind: 'ceiling' | 'destination' | 'landing'; needM: number } | null {
   if (c.minSafeRelAltM > ceilingM) return { kind: 'ceiling', needM: c.minSafeRelAltM }
+  if (ending === 'land' && c.landingNear) return { kind: 'landing', needM: LANDING_CLEARANCE_M }
   if (altM < c.destMinSafeRelAltM) return { kind: 'destination', needM: c.destMinSafeRelAltM }
   return null
+}
+
+/** Why a route can't land at its last stop: the building too close, as a sentence. */
+export function landingWarning(near: { name: string | null; heightM: number; distanceM: number }): string {
+  const what = near.name ?? 'a building'
+  return near.distanceM < 1
+    ? `It can’t land on ${what}: the last stop is on the building. Choose a landing spot at least ${LANDING_CLEARANCE_M} m from any building.`
+    : `It can’t land there: ${what} is only ${Math.floor(near.distanceM)} m away. Choose a landing spot at least ${LANDING_CLEARANCE_M} m from any building.`
 }
 
 /**
@@ -155,8 +164,6 @@ type RouteRun = {
   /** The first step and stop of the way home (a route ending by coming home); the ends of the lists otherwise. */
   returnFrom: number
   homeFrom: number
-  /** The roof it ends by "landing" on (simulated), or null. */
-  roof: Roof | null
 }
 
 /** A planned route in flight, as the panel shows it. */
@@ -180,8 +187,6 @@ export type RouteProgress = {
   paused: boolean
   /** Waiting to start (to let another drone pass): seconds to go, else null. */
   startsInS: number | null
-  /** The roof it ends by "landing" on (simulated), or null. */
-  roof: Roof | null
 }
 
 /** A route refused because it meets another drone, and the wait that would let it pass. */
@@ -238,8 +243,6 @@ type BuiltRoute = {
   stepOf: ReturnType<typeof missionItems>['stepOf']
   record: RoutePlan
   batteryNeeded: number | null
-  /** The roof it ends by "landing" on (simulated), or null. */
-  roof: Roof | null
 }
 
 /** A route described in words: asking Claude, its questions, a problem, or the route it made. */
@@ -316,9 +319,6 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
   useEffect(() => px4.onRoute(setBridgeRoute), [px4])
   /** Keeping clear of another drone (the bridge's in-flight guard). */
   const [traffic, setTraffic] = useState<DroneTraffic | null>(px4.traffic)
-  /** "Landed" on a roof (simulated: holding just above it), as the bridge reports it. */
-  const [onRoof, setOnRoof] = useState<Roof | null>(px4.roof)
-  useEffect(() => px4.onRoof(setOnRoof), [px4])
   useEffect(() => px4.onTraffic(setTraffic), [px4])
   /** The route just refused for meeting another drone: "Start in X" sends it again with the wait. */
   const [trafficOffer, setTrafficOffer] = useState<(TrafficOffer & { start: () => void }) | null>(null)
@@ -578,7 +578,7 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
   // The route as flown: with detours round tall buildings once the check has found them.
   const planPath = routeCheck?.status === 'done' ? routeCheck.path : routeStops
   const legMinSafeM = routeCheck?.status === 'done' ? routeCheck.legMinSafeM : routeStops.map(() => 0)
-  const planSteps = planning && start ? routeSteps(start, planPath, legMinSafeM, planAltM, routeEnding, roofAlt(routeCheck)) : null
+  const planSteps = planning && start ? routeSteps(start, planPath, legMinSafeM, planAltM, routeEnding) : null
   const routeEstimate = planSteps && start ? estimateRoute(start, planSteps, simConfig) : null
   const routeBattery =
     planSteps && start && hud && routeEstimate && routeCheck?.status === 'done'
@@ -630,7 +630,6 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
       heightM: step ? ('altM' in step ? step.altM : (hud?.state.relAltM ?? 0)) : routeRun.altM,
       remaining: step && start ? estimateRoute(start, steps.slice(i), simConfig) : null,
       finalDescent: phase === 'descending' && !steps.some((st, k) => k > i && st.kind === 'fly'),
-      roof: routeRun.roof,
     }
   }
 
@@ -701,8 +700,8 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
    */
   /**
    * The planned route as PX4 mission points, checked from where the drone is now (`s`):
-   * clear of the buildings at `chosenAltM` (or higher, with raiseToSafe), not landing on a
-   * roof, with enough battery for it and the way home after. `batteryNeeded`: the battery it
+   * clear of the buildings at `chosenAltM` (or higher, with raiseToSafe), landing (if it
+   * does) clear of the buildings, with enough battery for it and the way home after. `batteryNeeded`: the battery it
    * needs to start (the route, the way home and the reserve; null without building data).
    */
   const buildRoute = useCallback(
@@ -719,26 +718,28 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
         // Planned in the background (a fleet plan): no planner to pick a height, so go
         // high enough for the destination.
         if (opts.raiseToSafe) altM = Math.max(altM, Math.ceil(check.destMinSafeRelAltM))
-        const problem = routeProblem(check, altM, config.ceilingM)
+        const problem = routeProblem(check, altM, config.ceilingM, routeEnding)
         if (problem) {
           return {
             error:
               problem.kind === 'ceiling'
                 ? `This mission needs ${problem.needM} m to clear the buildings on the way, above the ${config.ceilingM} m ceiling.`
-                : `Too low for the destination: it needs at least ${problem.needM} m.`,
+                : problem.kind === 'landing' && check.landingNear
+                  ? landingWarning(check.landingNear)
+                  : `Too low for the destination: it needs at least ${problem.needM} m.`,
           }
         }
         legMinSafe = check.legMinSafeM
         path = check.path
         // Enough battery for the route and the flight home after it?
-        const steps = routeSteps(start, path, legMinSafe, altM, routeEnding, roofAlt(check))
+        const steps = routeSteps(start, path, legMinSafe, altM, routeEnding)
         const b = batteryFor(estimateRoute(start, steps, config), path, check, altM, s, config)
         batteryNeeded = Math.min(1, b.now - b.atHome + b.reserve)
         if (!b.ok) {
           return { error: `Not enough battery: this mission and the flight home would leave ${pct(b.atHome)}, under the ${pct(b.reserve)} reserve.` }
         }
       }
-      let plan = { steps: routeSteps(start, path, legMinSafe, altM, routeEnding, roofAlt(check)), stops: path }
+      let plan = { steps: routeSteps(start, path, legMinSafe, altM, routeEnding), stops: path }
       let returnFrom = plan.steps.length
       if (routeEnding === 'return') {
         // The way home from the last stop is part of the mission (as the Return button flies it).
@@ -763,8 +764,7 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
         text: compose.state === 'done' ? compose.text : null,
         ...sourceOf(loaded, routeStops),
       }
-      const roof = routeEnding === 'land' && check?.status === 'done' && check.landOn ? { name: check.landOn.name, heightM: check.landOn.heightM } : null
-      return { altM, path, plan, returnFrom, items, stepOf, record, batteryNeeded, roof }
+      return { altM, path, plan, returnFrom, items, stepOf, record, batteryNeeded }
     },
     [routeStops, routeSafety, routeEnding, compose, loaded],
   )
@@ -786,12 +786,12 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
       // Recheck from exactly where the drone is now.
       const built = await buildRoute(s, chosenAltM, opts)
       if ('error' in built) return fail(built.error)
-      const { altM, path, plan, returnFrom, items, stepOf, record, roof } = built
+      const { altM, path, plan, returnFrom, items, stepOf, record } = built
       const start = { inAir: inAirRef.current }
       const firstWait = opts.minWaitS || undefined
       const fly = async (waitS?: number): Promise<StartResult> => {
         const id = crypto.randomUUID()
-        if (!(await px4Command('flyRoute', { points: items, routeId: id, waitS, plan: record, roof, group: opts.group }))) {
+        if (!(await px4Command('flyRoute', { points: items, routeId: id, waitS, plan: record, group: opts.group }))) {
           // Meets another drone: start it once that one has passed (a fleet start does that
           // straight away; otherwise it's offered).
           const err = lastErrorRef.current
@@ -805,7 +805,7 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
         if (!start.inAir) droneView?.clearTrail()
         setAutopilot(true)
         lastRoute.current = { start: { lat: s.lat, lon: s.lon }, path }
-        updateRun({ id, steps: plan.steps, stepOf, stops: plan.stops, altM, kind: 'route', ending: routeEnding, returnFrom, homeFrom: path.length, roof })
+        updateRun({ id, steps: plan.steps, stepOf, stops: plan.stops, altM, kind: 'route', ending: routeEnding, returnFrom, homeFrom: path.length })
         return { ok: true, waitS: waitS ?? null }
       }
       return fly(firstWait)
@@ -819,13 +819,13 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
    */
   /** The planned route built from where the drone is, for a multi-drone mission (check or schedule). */
   const buildPart = useCallback(
-    async (chosenAltM: number): Promise<{ points: MissionItem[]; batteryNeeded: number; roof: Roof | null; plan: RoutePlan } | { error: string }> => {
+    async (chosenAltM: number): Promise<{ points: MissionItem[]; batteryNeeded: number; plan: RoutePlan } | { error: string }> => {
       const s = stateRef.current
       if (!s) return { error: 'Waiting for the drone’s position.' }
       const built = await buildRoute(s, chosenAltM, { raiseToSafe: true })
       if ('error' in built) return { error: built.error }
       if (built.batteryNeeded === null) return { error: 'The building data isn’t loaded yet: try again in a moment.' }
-      return { points: built.items, batteryNeeded: built.batteryNeeded, roof: built.roof, plan: built.record }
+      return { points: built.items, batteryNeeded: built.batteryNeeded, plan: built.record }
     },
     [buildRoute],
   )
@@ -838,7 +838,7 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
       const built = await buildRoute(s, chosenAltM)
       if ('error' in built) throw new Error(built.error)
       if (built.batteryNeeded === null) throw new Error('The building data isn’t loaded yet, so the mission can’t be checked: try again in a moment.')
-      return px4.scheduleRoute({ name, plan: built.record, points: built.items, batteryNeeded: built.batteryNeeded, spec, roof: built.roof })
+      return px4.scheduleRoute({ name, plan: built.record, points: built.items, batteryNeeded: built.batteryNeeded, spec })
     },
     [buildRoute, px4],
   )
@@ -919,7 +919,7 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
     setRouteStops([])
     setAutopilot(true)
     const n = check.path.length
-    updateRun({ id, steps, stepOf, stops: check.path, altM: RETURN_MIN_ALT_M, kind: 'return', ending: 'hover', returnFrom: 0, homeFrom: n, roof: null })
+    updateRun({ id, steps, stepOf, stops: check.path, altM: RETURN_MIN_ALT_M, kind: 'return', ending: 'hover', returnFrom: 0, homeFrom: n })
   }, [routeSafety, px4Command, updateRun])
   useEffect(() => {
     returnHomeRef.current = returnHome
@@ -1144,7 +1144,6 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
         trafficOffer: trafficOffer && { droneName: trafficOffer.droneName, waitS: trafficOffer.waitS },
         onStartLater: () => trafficOffer?.start(),
         traffic: traffic && { ...traffic, droneName: px4.nameOf(traffic.with) },
-        onRoof,
         onCommand: (action: Px4Command, params?: Px4CommandParams) => void px4Command(action, params),
         canFly,
         keysActive,
@@ -1198,8 +1197,6 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
     mine,
     /** Keeping clear of another drone right now (for the drone picker). */
     traffic,
-    /** "Landed" on a roof (simulated), or null. */
-    onRoof,
     /** Saved routes and the history (App's route library). */
     library: {
       loadPlan,
@@ -1348,11 +1345,10 @@ async function checkRoute(
   const homePoint = s.home ?? { lat: s.lat, lon: s.lon }
   const { path, legs, detours, blocked } = await planLegs(safety, { lat: s.lat, lon: s.lon }, stops, homeAmslM, ceilingM)
   const home: FlyToTarget = { lat: homePoint.lat, lon: homePoint.lon, label: 'Home' }
-  const [back, landOn] = await Promise.all([
+  const [back, near] = await Promise.all([
     planLegs(safety, stops[stops.length - 1], [home], homeAmslM, ceilingM),
-    safety.buildingAt(stops[stops.length - 1]).catch(() => null),
+    safety.landingObstacle(stops[stops.length - 1]).catch(() => null),
   ])
-  const roof = landOn ? { name: landOn.name, heightM: landOn.heightM, roofRelM: landOn.roofM - homeAmslM } : null
   const worst = blocked ?? legs.reduce((w, r) => (r.minSafeRelAltM > w.minSafeRelAltM ? r : w), legs[0])
   const last = legs[legs.length - 1]
   return {
@@ -1367,17 +1363,12 @@ async function checkRoute(
     homeLegMinSafeM: back.legs.map((r) => r.minSafeRelAltM),
     path,
     detours,
-    landOn: roof,
+    landingNear: near && { ...describe(near.building)!, distanceM: near.distanceM },
   }
 }
 
 function describe(b: Building | null) {
   return b ? { name: buildingName(b), heightM: Math.round(b.roofM - b.groundM) } : null
-}
-
-/** A route ending by landing on a roof: the height it stops at (just above the roof), else null. */
-function roofAlt(check: RouteCheckInfo | null): number | null {
-  return check?.status === 'done' && check.landOn ? Math.ceil(check.landOn.roofRelM + ROOF_HOVER_M) : null
 }
 
 /** Same level and the same whole minutes left: no re-render needed. */

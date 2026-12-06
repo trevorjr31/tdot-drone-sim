@@ -21,7 +21,6 @@ Once logged in (drone messages carry "droneId", see "Drones" below):
                                 "route": {"id", "current", "total", "state", "startsInS"?}|null,  (see "Routes")
                                 "controller": str|null,                            (the pilot flying it)
                                 "traffic": {"with": n, "action": "climbing"|"holding"}|null,  (see "Traffic")
-                                "roof": {"name": str|null, "heightM": n}|null,  (see "Roof landings")
                                 "enabled": bool}, ...]}  (turned on: see "Drones")
                    {"type": "state",  "droneId": n, "state": {...DroneState...}}   (RATE_HZ, each drone)
                    {"type": "ack",    "id": str, "ok": bool, "error": str|null, "plan"?: {...},  (plan: composeRoute)
@@ -36,7 +35,6 @@ Once logged in (drone messages carry "droneId", see "Drones" below):
                     "text"?: str, "context"?: {...},  (composeRoute: the pilot's words, see compose.py)
                     "routeId"?: str, "points"?: [...],  (flyRoute: the route's points, see route.py)
                     "waitS"?: n, "ignoreTraffic"?: bool,  (flyRoute: start later; skip the traffic check)
-                    "roof"?: {"name", "heightM"},  (flyRoute: it ends by "landing" on this roof)
                     "group"?: {"id", "name", "size", "part"},  (flyRoute: part of a multi-drone mission)
                     "enabled"?: bool, "kind"?: "simulation"|"px4"}  (setDroneEnabled: see "Drones")
                      Saved routes and schedules (store.py, schedule.py), no PX4 needed: "history"
@@ -44,11 +42,11 @@ Once logged in (drone messages carry "droneId", see "Drones" below):
                      first; "before": the last run of the newer page), "more" (older ones left); "templates" (viewers too) → "templates"; "saveTemplate"
                      {name, plan, replace?}; "deleteTemplate" {templateId}; "schedules" (viewers too)
                      → "schedules", "timeZone"; "scheduleRoute" {droneId, name, plan, points,
-                     batteryNeeded, spec, roof?}; "pauseSchedule" {scheduleId, paused}; "runSchedule"
+                     batteryNeeded, spec}; "pauseSchedule" {scheduleId, paused}; "runSchedule"
                      {scheduleId} → "result" (started|skipped), "note" (fly it now, with the same
                      checks); "deleteSchedule" {scheduleId}. Multi-drone missions (see "Missions"):
                      "checkMission" {parts: [{droneId, points, offsetS}]} → "startsS"; "scheduleMission"
-                     {name, plan (kind "multi"), spec, parts: [{droneId, points, batteryNeeded, roof?,
+                     {name, plan (kind "multi"), spec, parts: [{droneId, points, batteryNeeded,
                      offsetS}]}. History runs carry "group" (null, or the mission they were part of);
                      without droneId a mission's runs come as one entry (its newest) with "parts".
                    {"type": "velocity", "droneId": n, "forwardMs": n, "rightMs": n, "downMs": n, "yawRateDegS": n}
@@ -133,13 +131,6 @@ PX4 holds; "resumeRoute" carries on), "done" (the last point reached), or "stopp
 command, keyboard flying, or PX4 itself, e.g. a low-battery Return, took over). While a
 route is loaded PX4's Return follows it backwards (RTL_TYPE 2), its legs being clear of the
 buildings; the return path replaces it once the route is over, and landing clears it.
-
-Roof landings (simulated): PX4 can only land at ground level in the sim, so a route the app
-plans to end by landing on a roof ends instead just above it (ROOF_HOVER_M in drone.py, clear
-of the app's crash check) and holds there, with "roof" in flyRoute. Once PX4 finishes it,
-the drone counts as landed on that roof: "roof" in its status, the history says so, and the
-battery drains as if idling on the ground. Anything that moves it (a command, keyboard
-flying, PX4 switching mode, e.g. a low-battery Return, landing, a reset) ends that.
 
 Traffic: the bridge keeps the drones apart (traffic.py), whoever flies them. A new route is
 checked against where the other drones will be (their routes, at the sim config's speeds,
@@ -611,7 +602,7 @@ class Bridge:
             controller = claim["user"] if claim and claim["user"] != user else None
             reason = schedule.preflight(drone.preflight_state(points[0], sc["batteryNeeded"], controller))
             if not reason:
-                msg = {"points": points, "plan": sc["plan"], "routeId": f"schedule-{sc['id']}-{int(due)}", "roof": sc.get("roof")}
+                msg = {"points": points, "plan": sc["plan"], "routeId": f"schedule-{sc['id']}-{int(due)}"}
                 try:
                     try:
                         await drone.fly_route(msg, user, tag)
@@ -675,7 +666,7 @@ class Bridge:
             return "skipped", reason
         notes, started = [], 0
         for i, (d, p) in enumerate(zip(drones, parts)):
-            msg = {"points": p["points"], "plan": p["plan"], "routeId": f"schedule-{sc['id']}-{int(due)}-{i}", "roof": p.get("roof"),
+            msg = {"points": p["points"], "plan": p["plan"], "routeId": f"schedule-{sc['id']}-{int(due)}-{i}",
                    "group": {**group, "part": i}, "waitS": p.get("offsetS") or 0}
             try:
                 try:
@@ -757,7 +748,7 @@ class Bridge:
             if isinstance(need, bool) or not isinstance(need, (int, float)) or not 0 < need <= 1:
                 raise ValueError("batteryNeeded must be over 0 and at most 1")
             stored.append({"droneId": d.id, "plan": plan["parts"][i]["plan"], "points": raw["points"], "batteryNeeded": float(need),
-                           "roof": route.parse_roof(raw.get("roof"), pts), "offsetS": p["offsetS"]})
+                           "offsetS": p["offsetS"]})
         # The parts against each other (other drones' flights now say nothing about later).
         for s, start in zip(stored, self.mission_starts(parts, with_traffic=False)):
             s["offsetS"] = start
@@ -765,7 +756,7 @@ class Bridge:
         user = self.sessions[ws]["user"]["name"]
         first = stored[0]
         sc = self.store.add_schedule(msg.get("name"), first["droneId"], plan, first["points"], first["batteryNeeded"], spec, user,
-                                     first["roof"], parts=stored)
+                                     parts=stored)
         log.info("Scheduled mission %r on %s, %s, by %s", sc["name"], ", ".join(p["drone"].name for p in parts), schedule.describe(spec), user)
         return sc
 
@@ -819,9 +810,8 @@ class Bridge:
         if isinstance(need, bool) or not isinstance(need, (int, float)) or not 0 < need <= 1:
             raise ValueError("batteryNeeded must be over 0 and at most 1")
         spec = schedule.clean_spec(msg.get("spec"))
-        roof = route.parse_roof(msg.get("roof"), points)
         user = self.sessions[ws]["user"]["name"]
-        sc = self.store.add_schedule(msg.get("name"), drone.id, plan, msg["points"], float(need), spec, user, roof)
+        sc = self.store.add_schedule(msg.get("name"), drone.id, plan, msg["points"], float(need), spec, user)
         log.info("Scheduled %r on %s, %s, by %s", sc["name"], drone.name, schedule.describe(spec), user)
         return sc
 

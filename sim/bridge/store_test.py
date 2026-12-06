@@ -179,10 +179,6 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual((sc["name"], sc["droneId"], sc["batteryNeeded"], sc["enabled"], sc["createdBy"]), ("Morning check", 2, 0.4, True, "ann"))
         self.assertGreater(sc["nextAt"], time.time() * 1000)
         self.assertEqual(self.store.schedule_points(sc["id"]), self.points)
-        self.assertIsNone(sc["roof"])
-        roofed = self.store.add_schedule("Roof", 2, PLAN, self.points, 0.4, {"at": "10:00", "days": [0]}, "ann", {"name": "City Hall", "heightM": 99})
-        self.assertEqual(roofed["roof"], {"name": "City Hall", "heightM": 99})
-        self.store.delete_schedule(roofed["id"])
         due = sc["nextAt"] / 1000
         self.assertEqual(self.store.due_schedules(due - 1), [])
         self.assertEqual([x["id"] for x in self.store.due_schedules(due)], [sc["id"]])
@@ -251,8 +247,8 @@ class MissionTest(unittest.TestCase):
 
     def test_a_multi_drone_schedule_keeps_its_parts(self):
         pts = [{"lat": 43.65, "lon": -79.38, "relAltM": 30, "action": "takeoff"}]
-        parts = [{"droneId": 1, "plan": PLAN, "points": pts, "batteryNeeded": 0.3, "roof": None, "offsetS": 0},
-                 {"droneId": 3, "plan": PLAN, "points": pts, "batteryNeeded": 0.4, "roof": None, "offsetS": 20}]
+        parts = [{"droneId": 1, "plan": PLAN, "points": pts, "batteryNeeded": 0.3, "offsetS": 0},
+                 {"droneId": 3, "plan": PLAN, "points": pts, "batteryNeeded": 0.4, "offsetS": 20}]
         multi = {"kind": "multi", "parts": [{"plan": PLAN, "offsetS": 0}, {"plan": PLAN, "offsetS": 20}], "text": None}
         sc = self.store.add_schedule("Pair", 1, multi, pts, 0.3, {"at": "09:00", "days": [0, 1, 2, 3, 4, 5, 6]}, "ann", parts=parts)
         self.assertEqual([(p["droneId"], p["offsetS"]) for p in sc["parts"]], [(1, 0), (3, 20)])

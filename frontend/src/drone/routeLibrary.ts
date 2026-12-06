@@ -288,14 +288,13 @@ export function describeSpec(spec: ScheduleSpec): string {
 /** A label on a history entry: how it came about, or how it went. */
 export type RunTag = { label: string; title: string; tone: 'info' | 'good' | 'bad' }
 
-/** The labels a history entry shows: scheduled, skipped, roof landing, flown again, flight home. */
+/** The labels a history entry shows: scheduled, skipped, flown again, flight home (and N-drone mission). */
 export function runTags(r: HistoryRun): RunTag[] {
   const tags: RunTag[] = []
   if (r.parts) tags.push({ label: `${r.parts.length}-drone mission`, title: `A multi-drone mission: ${r.parts.map((p) => p.droneName).join(', ')}`, tone: 'info' })
   if (r.kind === 'return') tags.push({ label: 'Flight home', title: 'The Return button: home round any tall buildings', tone: 'info' })
   if (r.scheduleName) tags.push({ label: 'Scheduled', title: `Started by the schedule “${r.scheduleName}”`, tone: 'info' })
   if (r.result === 'skipped') tags.push({ label: 'Skipped', title: r.note ?? 'It couldn’t start', tone: 'bad' })
-  if (r.result === 'done' && r.note?.startsWith('landed on the roof')) tags.push({ label: 'Roof landing', title: r.note, tone: 'good' })
   const src = r.plan.source
   if (src) {
     const from = src.kind === 'saved' ? `the saved mission${src.name ? ` “${src.name}”` : ''}` : 'the history'

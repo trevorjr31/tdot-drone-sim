@@ -127,7 +127,7 @@ MIGRATIONS = [
     ALTER TABLE runs_new RENAME TO runs;
     CREATE INDEX runs_started ON runs(started_at);
     """,
-    # A scheduled route that ends by "landing" on a roof (simulated): the building, JSON.
+    # A scheduled route that ended by "landing" on a roof (simulated; no longer made): the building, JSON.
     """
     ALTER TABLE schedules ADD COLUMN roof TEXT;
     """,
@@ -476,12 +476,12 @@ class Store:
     # --- schedules (schedule.py) ---------------------------------------------------
 
     def add_schedule(
-        self, name, drone_id: int, plan: dict, points: list, battery_needed: float, spec: dict, user: str, roof: dict | None = None,
+        self, name, drone_id: int, plan: dict, points: list, battery_needed: float, spec: dict, user: str,
         parts: list[dict] | None = None,
     ) -> dict:
         """
         A route to fly at set times (spec, checked by schedule.clean_spec): refused if it never would.
-        `parts`: a multi-drone mission's, each {"droneId", "plan", "points", "batteryNeeded", "roof",
+        `parts`: a multi-drone mission's, each {"droneId", "plan", "points", "batteryNeeded",
         "offsetS"} (then drone_id, points and so on are its first part's).
         """
         name = self.check_template_name(name)
@@ -491,10 +491,10 @@ class Store:
         if self.db.execute("SELECT COUNT(*) FROM schedules").fetchone()[0] >= schedule.MAX_SCHEDULES:
             raise StoreError(f"There are already {schedule.MAX_SCHEDULES} schedules: delete some first")
         schedule_id = self.db.execute(
-            """INSERT INTO schedules (name, drone_id, plan, points, battery_needed, spec, next_at, created_by, created_at, roof, parts)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO schedules (name, drone_id, plan, points, battery_needed, spec, next_at, created_by, created_at, parts)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (name, drone_id, json.dumps(plan), json.dumps(points), battery_needed, json.dumps(spec), next_at, user, time.time(),
-             json.dumps(roof) if roof else None, json.dumps(parts) if parts else None),
+             json.dumps(parts) if parts else None),
         ).lastrowid
         return self.schedule(schedule_id)
 
@@ -513,7 +513,6 @@ class Store:
             "lastAt": int(r["last_at"] * 1000) if r["last_at"] is not None else None,
             "lastResult": r["last_result"],
             "lastNote": r["last_note"],
-            "roof": json.loads(r["roof"]) if r["roof"] else None,
             # A multi-drone mission's parts, without their mission points (schedule_parts has them).
             "parts": [{k: v for k, v in p.items() if k != "points"} for p in json.loads(r["parts"])] if r["parts"] else None,
         }

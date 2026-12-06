@@ -69,23 +69,13 @@ export function legCrossings(start: RouteStart, legMinSafeM: number[], altM: num
   return cross
 }
 
-/**
- * The roof landing's hover height above the roof (simulated: PX4 can only land at ground
- * level here). Clear of the crash check's 2.5 m margin over a roof (useCollisions.ts).
- */
-export const ROOF_HOVER_M = 4
-
-/**
- * The steps the autopilot flies, in order. `roofAltM`: a route ending by landing on a roof
- * ends by descending to this height (the roof plus ROOF_HOVER_M, above home) instead.
- */
+/** The steps the autopilot flies, in order. */
 export function routeSteps(
   start: RouteStart,
   stops: FlyToTarget[],
   legMinSafeM: number[],
   altM: number,
   ending: RouteEnding = 'hover',
-  roofAltM: number | null = null,
 ): RouteStep[] {
   const cross = legCrossings(start, legMinSafeM, altM, stops)
   const steps: RouteStep[] = []
@@ -104,9 +94,7 @@ export function routeSteps(
     if (dest.hoverS) steps.push({ kind: 'hover', seconds: dest.hoverS, lat: dest.lat, lon: dest.lon, altM: height, stop: i })
   }
   if (!stops.length) return steps
-  // Landing on a roof (simulated): down to just above it and hold there (PX4 only lands at ground level).
-  if (ending === 'land' && roofAltM !== null) steps.push({ kind: 'vertical', altM: roofAltM, lat: at.lat, lon: at.lon, atStart: false })
-  else if (ending === 'land') steps.push({ kind: 'land', lat: at.lat, lon: at.lon })
+  if (ending === 'land') steps.push({ kind: 'land', lat: at.lat, lon: at.lon })
   else if (ending === 'hover' && altM < height - ROUTE_HEIGHT_TOLERANCE_M)
     steps.push({ kind: 'vertical', altM, lat: at.lat, lon: at.lon, atStart: false })
   return steps
