@@ -90,9 +90,9 @@ export function installBuildingPicking(viewer: Viewer): () => void {
     const near = c.nearestAddressed(lon, lat, NEAR_ADDRESS_M)
     if (!near?.building.address) return showNeighbourhood()
     viewer.selectedEntity = new Entity({
-      name: `Near ${near.building.address.place ?? near.building.address.addresses[0]}`,
+      name: near.building.address.place ?? near.building.address.addresses[0],
       position,
-      description: nearDescription(near.building, near.distanceM, neighbourhood),
+      description: nearDescription(near.building, neighbourhood),
     })
   }, ScreenSpaceEventType.LEFT_CLICK)
 
@@ -153,14 +153,13 @@ function neighbourhoodRow(neighbourhood: Entity | undefined): string {
   return `<tr><th>Neighbourhood</th><td>${escapeHtml(neighbourhood.name ?? '')}${number ? ` (#${number})` : ''}</td></tr>`
 }
 
-/** Off a building: the nearest address, how far, and the neighbourhood. */
-function nearDescription(b: Building, distanceM: number, neighbourhood: Entity | undefined): string {
+/** Off a building: the nearest address (shown as the address, without how far) and the neighbourhood. */
+function nearDescription(b: Building, neighbourhood: Entity | undefined): string {
   const a = b.address!
   const row = (label: string, value: string) => `<tr><th>${label}</th><td>${value}</td></tr>`
   return `
     <table class="cesium-infoBox-defaultTable"><tbody>
-      ${row('Nearest address', `${a.addresses.map(escapeHtml).join('<br>')}${a.place ? `<br>(${escapeHtml(a.place)})` : ''}`)}
-      ${row('Distance', `${Math.max(1, Math.round(distanceM))} m`)}
+      ${row('Address', `${a.addresses.map(escapeHtml).join('<br>')}${a.place ? `<br>(${escapeHtml(a.place)})` : ''}`)}
       ${neighbourhoodRow(neighbourhood)}
       ${a.ward ? row('Ward', escapeHtml(a.ward)) : ''}
       ${row('Source', 'City of Toronto 3D Massing and Address Points')}
