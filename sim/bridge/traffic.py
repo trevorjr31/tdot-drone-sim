@@ -279,9 +279,35 @@ def route_conflict(timeline: list[Vec], others: dict[int, list[Vec]], delay_s: f
     return None
 
 
-def earliest_start(timeline: list[Vec], others: dict[int, list[Vec]]) -> float | None:
-    """The shortest wait (seconds, a multiple of START_STEP_S) after which the route is clear, or None."""
-    wait = START_STEP_S
+def waiting(timeline: list[Vec], wait_s: float) -> list[Vec]:
+    """A timeline started `wait_s` later: at its start (on the ground) until then."""
+    return [timeline[0]] * int(round(wait_s / TIMELINE_STEP_S)) + timeline
+
+
+def mission_starts(timelines: list[list[Vec]], others: dict[int, list[Vec]], offsets: list[float]) -> list[float] | int:
+    """
+    A multi-drone mission's parts, in order: when each can start (seconds from now, at least its
+    own offset) without meeting the other drones or the parts before it. Returns the index of
+    the first part no wait clears instead.
+    """
+    starts: list[float] = []
+    for i, tl in enumerate(timelines):
+        seen = dict(others)
+        for j, s in enumerate(starts):
+            seen[-1 - j] = waiting(timelines[j], s)
+        start = offsets[i] if route_conflict(tl, seen, offsets[i]) is None else earliest_start(tl, seen, offsets[i])
+        if start is None:
+            return i
+        starts.append(start)
+    return starts
+
+
+def earliest_start(timeline: list[Vec], others: dict[int, list[Vec]], at_least_s: float = 0.0) -> float | None:
+    """
+    The shortest wait (seconds, a multiple of START_STEP_S, from `at_least_s` up) after which
+    the route is clear, or None.
+    """
+    wait = max(START_STEP_S, math.ceil(at_least_s / START_STEP_S) * START_STEP_S)
     while wait <= MAX_START_WAIT_S:
         if route_conflict(timeline, others, wait) is None:
             return wait

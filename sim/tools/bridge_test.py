@@ -9,7 +9,10 @@ too little battery, then flown; both in the history), "land" on a roof (simulate
 just above it, reported as on the roof, until Land), take off, fly forward with keyboard-style
 velocity messages, let go (hover, then PX4 Hold), fly to a point, climb into the 120 m
 ceiling (PX4 must switch to Return), crash (motors cut: it must fall and disarm), and
-reset (PX4 restarts: back on the ground at home, geofence uploaded again).
+reset (PX4 restarts: back on the ground at home, geofence uploaded again). Drones can be
+turned off and on ("Add a drone"; the one tested is turned on for the test, and back off
+after if it was off), and a multi-drone mission is checked, scheduled, and skipped (in the
+history as one mission) when one of its drones is off.
 
 It logs in as two test users; add them first (the password is the one below):
 
@@ -185,6 +188,65 @@ async def check_login() -> str:
         return pilot["token"]
 
 
+def is_on(c: Client, drone_id: int) -> bool:
+    return any(d["id"] == drone_id and d.get("enabled", True) for d in c.drones)
+
+
+async def check_multi_mission(c: Client, was_on: dict[int, bool]) -> None:
+    """
+    A multi-drone mission with the tested drone and another (not the first, on the ground, free; turned on
+    for this if it's off): checked (when each part starts), scheduled, then with the other
+    drone off, flown now: skipped, both parts in the history as one mission. Refused while
+    a drone is off. Leaves the other drone as it found it.
+    """
+    # Not the first drone: it's always on, and this turns the other one off.
+    other = next((d for d in c.drones[1:] if d["id"] != DRONE_ID and d["px4Connected"] and not d.get("controller")
+                  and not c.states.get(d["id"], {}).get("inAir")), None)
+    if other is None:
+        print("Multi-drone mission: skipped (no other drone free and on the ground)")
+        return
+    oid = other["id"]
+    if not was_on[oid]:
+        await c.command("setDroneEnabled", droneId=oid, enabled=True)
+        await c.until(lambda: is_on(c, oid), 10, f"drone {oid} on")
+
+    def part(drone_id: int, offset_s: float) -> tuple[dict, dict]:
+        s = c.states[drone_id]
+        north = (s["lat"] + 30 / 110_574, s["lon"])
+        points = [{"lat": s["lat"], "lon": s["lon"], "relAltM": 15, "action": "takeoff"},
+                  {"lat": north[0], "lon": north[1], "relAltM": 15, "action": "land"}]
+        plan = {"kind": "route", "stops": [{"lat": north[0], "lon": north[1], "label": "North"}], "ending": "land", "altM": 15}
+        return ({"droneId": drone_id, "points": points, "batteryNeeded": 0.3, "offsetS": offset_s}, {"plan": plan, "offsetS": offset_s})
+
+    (pa, plan_a), (pb, plan_b) = part(DRONE_ID, 0), part(oid, 20)
+    starts = (await c.command("checkMission", parts=[pa, pb]))["startsS"]
+    if len(starts) != 2 or starts[0] != 0 or starts[1] < 20:
+        sys.exit(f"FAIL: checkMission's starts: {starts}")
+    mission = {"kind": "multi", "parts": [plan_a, plan_b], "text": None}
+    name = f"e2e mission {uuid.uuid4().hex[:6]}"
+    daily = {"at": "03:00", "days": [0, 1, 2, 3, 4, 5, 6]}
+    await c.command("scheduleMission", expect_refusal=True, name=name, plan=mission, spec=daily, parts=[pa, {**pb, "droneId": DRONE_ID}])
+    sched = (await c.command("scheduleMission", name=name, plan=mission, spec=daily, parts=[pa, pb]))["schedule"]
+    if [p["droneId"] for p in sched.get("parts") or []] != [DRONE_ID, oid]:
+        sys.exit(f"FAIL: the mission schedule's parts: {sched}")
+
+    # The other drone off: flying it now is skipped, with why, and both parts are in the history as one mission.
+    await c.command("setDroneEnabled", droneId=oid, enabled=False)
+    await c.until(lambda: not is_on(c, oid), 10, f"drone {oid} off")
+    ran = await c.command("runSchedule", scheduleId=sched["id"])
+    if ran["result"] != "skipped" or "needs 2 drones" not in (ran["note"] or ""):
+        sys.exit(f"FAIL: a mission with a drone off should be skipped: {ran}")
+    run = (await c.command("history", droneId=None, limit=1))["runs"][0]  # every drone: missions grouped
+    if len(run.get("parts") or []) != 2 or (run.get("group") or {}).get("name") != name or run["result"] != "skipped":
+        sys.exit(f"FAIL: the skipped mission in the history: {run}")
+    await c.command("scheduleMission", expect_refusal=True, name=name + " again", plan=mission, spec=daily, parts=[pa, pb])
+    await c.command("deleteSchedule", scheduleId=sched["id"])
+    if was_on[oid]:
+        await c.command("setDroneEnabled", droneId=oid, enabled=True)
+    print(f"Multi-drone mission: checked (part B starts at {starts[1]:.0f} s), scheduled, skipped with {other['name']} off ({ran['note']}), "
+          "one entry in the history; deleted")
+
+
 async def main():
     print(f"Connecting to bridge at {BRIDGE_URL}…")
     token = await check_login()
@@ -207,6 +269,18 @@ async def main():
                 if i < j and distance_m(homes[i]["lat"], homes[i]["lon"], homes[j]["lat"], homes[j]["lon"]) < 10:
                     sys.exit(f"FAIL: drones {i} and {j} have the same home")
         print(f"Drones: {', '.join(d['name'] for d in c.drones)}, each at its own home")
+
+        # Drones on and off: the first is always on, a real PX4 can't be added yet, and a drone
+        # that's off refuses commands until it's turned on ("Add a drone").
+        first_id = c.drones[0]["id"]
+        was_on = {d["id"]: d.get("enabled", True) for d in c.drones}
+        await c.command("setDroneEnabled", expect_refusal=True, droneId=first_id, enabled=False)
+        await c.command("setDroneEnabled", expect_refusal=True, droneId=DRONE_ID, enabled=True, kind="px4")
+        if not was_on[DRONE_ID]:
+            await c.command("claim", expect_refusal=True)
+            await c.command("setDroneEnabled", droneId=DRONE_ID, enabled=True)
+            await c.until(lambda: is_on(c, DRONE_ID), 10, f"drone {DRONE_ID} on in the status")
+        print(f"Drones on/off: {c.drones[0]['name']} always on, real PX4 refused, drone {DRONE_ID} on")
         if c.controller:
             sys.exit(f"FAIL: {c.controller} already controls drone {DRONE_ID} (is the app open?)")
         await c.command("takeoff", expect_refusal=True, altitudeM=TAKEOFF_ALT_M)
@@ -378,6 +452,8 @@ async def main():
         await c.until(lambda: c.route is None, 10, "scheduled route cleared after landing")
         await asyncio.sleep(3)
 
+        await check_multi_mission(c, was_on)
+
         # Roof landing (simulated): a route that ends by "landing" on a roof ends just above it
         # (the app works out the height; any building will do here: the bridge has no building
         # data) and holds there, reported as on the roof; a command takes it off.
@@ -495,6 +571,9 @@ async def main():
 
         await c.command("release")
         await c.until(lambda: c.controller is None, 10, "control given up in the status")
+        if not was_on[DRONE_ID]:
+            await c.command("setDroneEnabled", droneId=DRONE_ID, enabled=False)
+            print(f"Drones on/off: drone {DRONE_ID} turned back off")
         print("PASS")
         pump.cancel()
 

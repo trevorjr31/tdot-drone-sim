@@ -16,7 +16,7 @@ import {
   type Roof,
 } from './px4Bridge'
 import type { CrashSite } from './crash'
-import type { RoutePlan, ScheduleSpec } from './routeLibrary'
+import type { PlanSource, RoutePlan, ScheduleSpec } from './routeLibrary'
 import { useCollisions } from './useCollisions'
 import { loadMassingIndex, loadMassingTile, loadPlaces } from '../data/torontoData'
 import { namedPlace, nearestPlaces } from '../places/nearby'
@@ -219,7 +219,14 @@ export type StartOptions = {
   raiseToSafe?: boolean
   /** Meets another drone's route: wait the time the bridge suggests instead of asking. */
   autoWait?: boolean
+  /** Part of a multi-drone mission: which, for the history. */
+  group?: MissionGroup
+  /** Start this long from now at the earliest (a mission part's offset). */
+  minWaitS?: number
 }
+
+/** The multi-drone mission a route is part of (the history shows its parts as one entry). */
+export type MissionGroup = { id: string; name: string | null; size: number; part: number }
 
 /** A planned route as PX4 mission points, checked (see buildRoute). */
 type BuiltRoute = {
@@ -319,6 +326,8 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
   const lastErrorRef = useRef<unknown>(null)
   /** A fleet plan's part for this drone is only "come home" (flown on Start all). */
   const homeOnlyRef = useRef(false)
+  // A plan loaded to fly again (a saved mission or from the history), while its stops are unchanged.
+  const [loaded, setLoaded] = useState<Loaded | null>(null)
   /** returnHome, for callbacks defined before it. */
   const returnHomeRef = useRef<() => Promise<void>>(async () => {})
   const [routeSafety, setRouteSafety] = useState<RouteSafety | null>(null)
@@ -746,11 +755,18 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
       }
       const { items, stepOf } = missionItems(start, plan.steps)
       // What the history keeps (and "Fly again" loads): the plan, not the mission points.
-      const record: RoutePlan = { kind: 'route', stops: routeStops, ending: routeEnding, altM, text: compose.state === 'done' ? compose.text : null }
+      const record: RoutePlan = {
+        kind: 'route',
+        stops: routeStops,
+        ending: routeEnding,
+        altM,
+        text: compose.state === 'done' ? compose.text : null,
+        ...sourceOf(loaded, routeStops),
+      }
       const roof = routeEnding === 'land' && check?.status === 'done' && check.landOn ? { name: check.landOn.name, heightM: check.landOn.heightM } : null
       return { altM, path, plan, returnFrom, items, stepOf, record, batteryNeeded, roof }
     },
-    [routeStops, routeSafety, routeEnding, compose],
+    [routeStops, routeSafety, routeEnding, compose, loaded],
   )
 
   const startRoute = useCallback(
@@ -772,15 +788,16 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
       if ('error' in built) return fail(built.error)
       const { altM, path, plan, returnFrom, items, stepOf, record, roof } = built
       const start = { inAir: inAirRef.current }
+      const firstWait = opts.minWaitS || undefined
       const fly = async (waitS?: number): Promise<StartResult> => {
         const id = crypto.randomUUID()
-        if (!(await px4Command('flyRoute', { points: items, routeId: id, waitS, plan: record, roof }))) {
+        if (!(await px4Command('flyRoute', { points: items, routeId: id, waitS, plan: record, roof, group: opts.group }))) {
           // Meets another drone: start it once that one has passed (a fleet start does that
           // straight away; otherwise it's offered).
           const err = lastErrorRef.current
           const conflict = err instanceof CommandError ? err.traffic : null
           const message = err instanceof Error ? err.message : 'Refused'
-          if (conflict?.waitS && opts.autoWait && waitS === undefined) return fly(conflict.waitS)
+          if (conflict?.waitS && opts.autoWait && waitS === firstWait) return fly(conflict.waitS)
           if (conflict?.waitS)
             setTrafficOffer({ droneName: px4.nameOf(conflict.droneId), waitS: conflict.waitS, start: () => void fly(conflict.waitS!) })
           return { ok: false, error: message }
@@ -791,7 +808,7 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
         updateRun({ id, steps: plan.steps, stepOf, stops: plan.stops, altM, kind: 'route', ending: routeEnding, returnFrom, homeFrom: path.length, roof })
         return { ok: true, waitS: waitS ?? null }
       }
-      return fly()
+      return fly(firstWait)
     },
     [buildRoute, updateRun, routeEnding, px4Command, droneView, px4],
   )
@@ -800,6 +817,19 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
    * Schedule the planned route (the bridge flies it at the times in `spec`), from where the
    * drone is on the ground now: the bridge checks it's there, and has the battery, before each run.
    */
+  /** The planned route built from where the drone is, for a multi-drone mission (check or schedule). */
+  const buildPart = useCallback(
+    async (chosenAltM: number): Promise<{ points: MissionItem[]; batteryNeeded: number; roof: Roof | null; plan: RoutePlan } | { error: string }> => {
+      const s = stateRef.current
+      if (!s) return { error: 'Waiting for the drone’s position.' }
+      const built = await buildRoute(s, chosenAltM, { raiseToSafe: true })
+      if ('error' in built) return { error: built.error }
+      if (built.batteryNeeded === null) return { error: 'The building data isn’t loaded yet: try again in a moment.' }
+      return { points: built.items, batteryNeeded: built.batteryNeeded, roof: built.roof, plan: built.record }
+    },
+    [buildRoute],
+  )
+
   const scheduleRoute = useCallback(
     async (name: string, spec: ScheduleSpec, chosenAltM: number) => {
       const s = stateRef.current
@@ -1070,9 +1100,10 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
    * planned afresh from where this drone is). Not while it flies a route. `from` names it.
    */
   const loadPlan = useCallback(
-    (plan: RoutePlan, from: string): boolean => {
+    (plan: RoutePlan, from: string, source?: PlanSource): boolean => {
       if (autopilot || plan.kind !== 'route' || !plan.stops.length) return false
       homeOnlyRef.current = false
+      setLoaded(source ? { stops: plan.stops, source } : null)
       setRouteStops(plan.stops)
       setRouteEnding(plan.ending)
       if (plan.altM !== null) setComposedAltM((prev) => ({ altM: plan.altM!, id: (prev?.id ?? 0) + 1 }))
@@ -1085,7 +1116,7 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
   /** The route being planned, to save (null when there's none). */
   const plannedRoute: RoutePlan | null =
     mission === 'route' && !autopilot && routeStops.length
-      ? { kind: 'route', stops: routeStops, ending: routeEnding, altM: planAltM, text: compose.state === 'done' ? compose.text : null }
+      ? { kind: 'route', stops: routeStops, ending: routeEnding, altM: planAltM, text: compose.state === 'done' ? compose.text : null, ...sourceOf(loaded, routeStops) }
       : null
 
   return {
@@ -1179,12 +1210,20 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
     },
     /** For a plan for several drones (App's fleet plan). */
     fleet: {
+      name: px4.name,
       /** Load this drone's steps into its planner. */
       applyComposed: (steps: ComposeStep[], text: string, summary: string) => applyComposed(steps, text, summary, true),
       /** Take control (resolves once the bridge agrees). */
       claim: () => px4.claim(),
       /** Start the planned route: high enough for its destination, waiting for other drones if it must. */
-      start: () => startRoute(composedAltM?.altM ?? planAltRef.current, { raiseToSafe: true, autoWait: true }),
+      start: (opts: Pick<StartOptions, 'group' | 'minWaitS'> = {}) =>
+        startRoute(composedAltM?.altM ?? planAltRef.current, { raiseToSafe: true, autoWait: true, ...opts }),
+      /** The planned route as mission points from where the drone is (for a mission's check or schedule). */
+      build: () => buildPart(composedAltM?.altM ?? planAltRef.current),
+      /** Load a plan into the planner (a mission part). */
+      loadPlan,
+      /** The route planned now, if any. */
+      planned: plannedRoute,
       /** Drop the plan (back to the pre-flight choice, or the controls in the air). */
       cancel: backToChoose,
     },
@@ -1346,4 +1385,11 @@ function sameBattery(a: BatteryInfo | null, b: BatteryInfo | null): boolean {
   if (!a || !b) return a === b
   const m = (x: number | null) => (x === null ? null : Math.round(x * 2))
   return a.level === b.level && m(a.minToReturn) === m(b.minToReturn) && m(a.minToLand) === m(b.minToLand)
+}
+
+type Loaded = { stops: FlyToTarget[]; source: PlanSource }
+
+/** Where a plan was loaded from, for the history's "Flown again", if these are still its stops. */
+function sourceOf(loaded: Loaded | null, stops: FlyToTarget[]): { source?: PlanSource } {
+  return loaded?.stops === stops ? { source: loaded.source } : {}
 }

@@ -1,6 +1,6 @@
 # TDot Drone Sim
 
-A drone simulator over a photorealistic 3D Toronto: a React and CesiumJS app showing Google's 3D tiles, flying a PX4 autopilot (SITL, in Docker) through a Python MAVSDK bridge. Fly it with the keyboard, or plan multi-stop missions that go round buildings too tall to cross, with distance, time and battery estimates, using City of Toronto building data. PX4 flies each mission itself, so it carries on if the browser closes. They can also be described in words ("fly to the nearest hospital, circle it, then come home"), for one drone or several at once ("drone 1 to Osgoode Hall, drone 2 circles City Hall"): Claude turns the text into steps, and the app plans them. A geofence, a realistic battery and a building-aware Return home keep it safe. Three drones fly at once, each taken over by one pilot, and the bridge keeps them apart: missions that would meet are refused (or start once the way is clear), and in the air one drone gives way to another.
+A drone simulator over a photorealistic 3D Toronto: a React and CesiumJS app showing Google's 3D tiles, flying a PX4 autopilot (SITL, in Docker) through a Python MAVSDK bridge. Fly it with the keyboard, or plan multi-stop missions that go round buildings too tall to cross, with distance, time and battery estimates, using City of Toronto building data. PX4 flies each mission itself, so it carries on if the browser closes. They can also be described in words ("fly to the nearest hospital, circle it, then come home"), for one drone or several at once ("drone 1 to Osgoode Hall, drone 2 circles City Hall"): Claude turns the text into steps, and the app plans them. A geofence, a realistic battery and a building-aware Return home keep it safe. Up to three drones fly at once (one is on to start with; add the others), each taken over by one pilot, missions can be made for two or three drones together, and the bridge keeps them apart: missions that would meet are refused (or start once the way is clear), and in the air one drone gives way to another.
 
 ![Plan a route over downtown Toronto: recent places in the search, the drone taking off](docs/screenshots/plan-a-route.png)
 
@@ -72,7 +72,17 @@ The sim settings are shared by all three.
 
 In the app, the picker above the drone card switches which drone you're looking at: the
 camera, the card and the readouts follow it, and each drone keeps its own planning and
-flight state while you look at another. Each drone has its name floating over it.
+flight state while you look at another. Each drone has its name floating over it, and its
+own colour (blue, orange, green) for its missions' paths and its dot in the picker and the
+history.
+
+**Drones on and off**: only Drone 1 is on to start with. A pilot adds another with **Add a
+drone** (the last tile in the picker, or Settings → Drones): **Simulation** turns on the
+next simulated drone; **Real PX4** is shown but not available yet. **Turn off** (Settings →
+Drones, for a drone on the ground that nobody else is flying) hides it again: from the
+picker, the 3D view and what Claude is told. Drone 1 is always on. The setting is shared by
+everyone and kept by the bridge. A drone that's off still runs in Docker (PX4 carries on),
+but the bridge refuses its commands and its schedules skip.
 
 ### Keeping the drones apart
 
@@ -314,14 +324,15 @@ you're planning from, and answers with a mission per drone. A request that names
 is for the one you're planning; one that names drones ("drone 1 to Osgoode Hall, drone 2
 fly 100 m west, drone 3 fly 60 m east", "the other two", "all three") gets a mission each.
 Each drone's part goes into its own planner, checked against the buildings as usual (open
-that drone in the picker to see or change it), and a **Plan for N drones** card lists them
-with distance and time. **Start all** takes control of the free drones and starts them one
-after another, each high enough for its destination. The bridge checks each against the
-missions already started (see "Keeping the drones apart"): one that would meet another waits
-the time the bridge suggests, and the card says so ("Starts in 20 s, to let another drone
-pass"). A drone another pilot is flying is skipped. In the sim, the example above started
-drone 1 straight away and drones 2 and 3 after 20 s and 1 min, and they never needed to
-give way in the air. See
+that drone in the picker to see or change it), and a **Mission for N drones** card lists
+them with distance and time. **Start all** takes control of the drones and starts them as
+one multi-drone mission, each high enough for its destination, at the times the bridge
+works out so their paths never meet (see "Multi-drone missions"); the card says when a part
+waits ("Starts in 20 s, so the paths never meet"). If another pilot is flying one of the
+drones, none start. Only drones that are on are offered to Claude. In the sim, the example
+above started drone 1 straight away and drones 2 and 3 after 20 s and 1 min, and they never
+needed to give way in the air. The card can also **Schedule…** it or **Save as a mission…**.
+See
 [frontend/src/drone/useFleetPlan.ts](frontend/src/drone/useFleetPlan.ts).
 
 It needs an Anthropic API key, kept in the bridge (never in the browser). Without one the
@@ -346,15 +357,20 @@ missions fly, through the clock changes, and the checks before each one.)
 
 ### Mission history and saved missions
 
-The **Missions & history** card (under the drone panel) lists every mission flown and
-the missions saved by name, kept by the bridge in `tdot.db`, so everyone logged in sees the
+The **Missions** menu (the button beside the settings gear) lists every mission flown, the
+missions saved by name and the scheduled ones, kept by the bridge in `tdot.db`, so everyone logged in sees the
 same lists.
 
-- **History**: each mission and flight home, newest first: when, which drone, who flew it,
-  its stops and how it ended ("Done", "Stopped: landed by the pilot", "Stopped: keyboard
-  flying took over", "Interrupted" if the bridge restarted mid-mission), the distance flown
-  and the battery used. The bridge opens a run when PX4 accepts a mission and closes it when
-  the mission ends, however that happens.
+- **History**: each mission and flight home, newest first, ten to a page (**Newer** /
+  **Older**) under the day it flew ("Today", "Yesterday", "Sat, Dec 5"): when, which drone
+  (a dot in its colour), who flew it, its stops and how it ended ("Done", "Stopped: landed by
+  the pilot", "Stopped: keyboard flying took over", "Interrupted" if the bridge restarted
+  mid-mission), the distance flown and the battery used. Labels say how it came about:
+  **Scheduled**, **Skipped** (a schedule that couldn't start), **Roof landing**, **Flown
+  again** (loaded from a saved mission or the history) and **Flight home** (the Return
+  button). The bridge opens a run when PX4 accepts a mission and closes it when the mission
+  ends, however that happens; it sends the history a page at a time, each page starting
+  after the last entry of the one before, so missions started meanwhile don't shift it.
 - **Fly again** loads a past mission into the viewed drone's planner, and **Load into …**
   does the same for a saved mission. Check it and press **Take off** as usual.
 - **Save the mission planned for …** (or **Save…** on a past mission) names it. A name that's
@@ -374,8 +390,8 @@ and [frontend/src/components/RouteLibrary.tsx](frontend/src/components/RouteLibr
 
 A mission can be flown at set times by the bridge, with nobody watching: once on a date, every
 day, on weekdays, at weekends or on chosen days, at a time in Toronto time (`SCHEDULE_TZ`).
-Plan the mission for a drone on the ground (or load a saved one), then in the **Missions &
-history** card press **Schedule it…**, name it and choose when. The **Scheduled** tab lists
+Plan the mission for a drone on the ground (or load a saved one), then in the **Missions**
+menu press **Schedule it…**, name it and choose when. The **Scheduled** tab lists
 the schedules: when each flies next, how the last run went and the battery it needs, with
 **Fly it now** (the same checks, straight away; the next time stays as it was), **Pause** /
 **Resume** and **Delete…**.
@@ -398,6 +414,41 @@ it wasn't running is skipped too, not flown late. Missions it starts are in the 
 the schedule's name. A pilot can take control of a drone flying a scheduled mission as usual.
 See [sim/bridge/schedule.py](sim/bridge/schedule.py).
 
+### Multi-drone missions
+
+A multi-drone mission has a part for each of 2 or 3 drones: each part a mission of its own
+(stops, how it ends, height). Which drone flies which part is chosen when it's flown or
+scheduled, so a 3-drone mission can be made with only one drone on.
+
+- **Make one**: in the **Missions** menu, **New multi-drone mission…**, choose 2 or 3
+  drones, then for each part plan a mission in the drone card (any drone) and press **Use
+  the mission planned for …**; then **Save…**. A mission in words that names several drones
+  ("drone 1 to the CN Tower, drone 2 circles City Hall") can be saved from its card with
+  **Save as a mission…**, and two or three drones flown together show in the history as
+  one, also with **Save as a mission…**.
+- **Fly one**: on a saved multi-drone mission, **Choose drones…** picks a drone (that's on)
+  for each part, and **Plan it on these drones** loads each part into its drone's planner,
+  checked against the buildings from where that drone is. The mission card lists the parts
+  (open one to change it); **Start all** takes control of the drones and starts them
+  together. If one part can't be planned or a drone is being flown by someone else, none
+  start.
+- **No collisions**: before starting, the bridge works out when each part must set off so no
+  part's path meets another's, nor a drone already flying (as in "Keeping the drones
+  apart"). A part that would meet another starts later ("Starts in 20 s, so the paths never
+  meet"); one that would meet another however long it waited is refused, with which part.
+  In the air, the drones still give way to each other as usual.
+- **Schedule one**: **Schedule…** on the mission card (every drone on the ground). The
+  schedule keeps each part's drone and its points from where that drone is. At its time it
+  only flies if every one of its drones is on and passes the checks above; if not, none fly
+  and it's skipped with why, for example "Skipped: it needs 3 drones, only 2 are on (Drone 3
+  is off)".
+- **History**: a multi-drone mission is one entry, labelled **2-drone mission** (or 3), with
+  a line per part: which drone, its stops and how it ended.
+
+If a 3-drone mission is chosen with fewer than 3 drones on, **Choose drones…** says to add a
+drone first. See [frontend/src/drone/useFleetPlan.ts](frontend/src/drone/useFleetPlan.ts)
+and `checkMission` / `scheduleMission` in [sim/bridge/bridge.py](sim/bridge/bridge.py).
+
 ### Smoke tests
 
 `flight_test.py` and `bridge_test.py` check home is in Toronto, take off to 20 m and land. `flight_test.py` talks to PX4
@@ -419,13 +470,17 @@ checks bad sim settings are refused and a good one is saved and reported,
 asks for a mission in words (refused without an API key; with one, checks Claude plans it, and gives a mission each to two drones named in one sentence),
 climbs into the 120 m ceiling and checks PX4 switches to Return, then crashes (motors cut:
 it must fall and disarm) and resets (back at home, geofence re-uploaded, return height back
-to the safe default):
+to the safe default). It also turns the drone it flies on if it's off (and back off at the
+end; Drone 1 can't be turned off, a real PX4 can't be added), and checks a multi-drone
+mission with another drone: when each part starts, scheduling it, and with the other drone
+turned off, a skipped run ("it needs 2 drones") that's one entry in the history:
 
 `traffic_flight_test.py` uses drones 2 and 3 (drone 1 is left alone): a mission through a
 hovering drone is refused (waiting won't help) and flown 20 m higher; a mission that meets
 another drone's mission is refused with a wait, then waits and flies; and two drones sent
 straight at each other at the same height: one gives way, they never get close, and both
-arrive. It resets both at the end.
+arrive. It turns drones 2 and 3 on for the test if they're off (and back off after), and
+resets both at the end.
 
 `bridge_test.py` and `traffic_flight_test.py` log in as two test users; add them once:
 

@@ -1,4 +1,4 @@
-import type { CSSProperties } from 'react'
+import type { CSSProperties, ReactNode } from 'react'
 import { droneColour } from '../drone/droneColours'
 import type { BridgeStatus } from '../drone/px4Bridge'
 
@@ -23,13 +23,15 @@ type Props = {
   drones: DronePickerItem[]
   selectedId: number
   onSelect: (id: number) => void
+  /** After the drones: "Add a drone". */
+  children?: ReactNode
 }
 
 /**
  * Which drone you're looking at: the camera, the drone card and the readouts follow the
  * selected one. Each shows whether it's flying and who has control.
  */
-export function DronePicker({ drones, selectedId, onSelect }: Props) {
+export function DronePicker({ drones, selectedId, onSelect, children }: Props) {
   return (
     <nav className="drone-picker" aria-label="Drones">
       {drones.map((d) => (
@@ -52,6 +54,7 @@ export function DronePicker({ drones, selectedId, onSelect }: Props) {
           </span>
         </button>
       ))}
+      {children}
     </nav>
   )
 }

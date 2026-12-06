@@ -6,7 +6,9 @@ import {
   parseSavedRoutes,
   parseSchedule,
   parseSchedules,
+  type AnyPlan,
   type HistoryRun,
+  type MultiPlan,
   type RoutePlan,
   type SavedRoute,
   type Schedule,
@@ -80,6 +82,8 @@ export type Px4CommandParams = {
   waitS?: number
   /** flyRoute: it ends by "landing" on this roof (simulated: it holds just above it). */
   roof?: Roof | null
+  /** flyRoute: the multi-drone mission it's part of (the history keeps the parts together). */
+  group?: { id: string; name: string | null; size: number; part: number }
   /**
    * flyRoute: skip the check against the other drones' routes (the flight home: it mustn't
    * be refused; the bridge still keeps the drones apart in the air).
@@ -190,6 +194,8 @@ type BridgeDrone = {
   route?: unknown
   /** The pilot flying it (who took control), or null. */
   controller?: string | null
+  /** Turned on (an older bridge doesn't say: all on). */
+  enabled?: boolean
   traffic?: unknown
   roof?: unknown
 }
@@ -204,7 +210,11 @@ function parseRoof(raw: unknown): Roof | null {
 }
 
 /** A drone the bridge knows about: id and name. */
-export type DroneInfo = { id: number; name: string }
+/** A drone the bridge has. `enabled`: turned on ("Add a drone"); one that's off is hidden. */
+/** One part of a multi-drone mission, built from its drone's position (to schedule it). */
+export type MissionPartRoute = { droneId: number; points: MissionItem[]; batteryNeeded: number; roof: Roof | null; offsetS: number }
+
+export type DroneInfo = { id: number; name: string; enabled: boolean }
 
 export type GeofenceStatus = {
   source: string | null
@@ -432,9 +442,16 @@ export class BridgeConnection {
   }
 
   /** The latest routes flown, newest first (every drone, or one). */
-  async history(droneId?: number, limit = 50): Promise<HistoryRun[]> {
-    const ack = await this.send('history', { droneId, limit }, COMMAND_TIMEOUT_MS, 'No reply from the bridge')
-    return parseRuns(ack.runs)
+  /**
+   * A page of the history, newest first: `before` is the last run of the newer page (none:
+   * the newest). `more`: there are older runs.
+   */
+  async history(
+    opts: { droneId?: number; limit?: number; before?: { startedAt: number; id: number } } = {},
+  ): Promise<{ runs: HistoryRun[]; more: boolean }> {
+    const { droneId, limit = 50, before } = opts
+    const ack = await this.send('history', { droneId, limit, before }, COMMAND_TIMEOUT_MS, 'No reply from the bridge')
+    return { runs: parseRuns(ack.runs), more: ack.more === true }
   }
 
   /** The saved routes (templates), by name. */
@@ -444,7 +461,7 @@ export class BridgeConnection {
   }
 
   /** Save a plan under a name (refused if the name is taken, unless `replace`). */
-  async saveRoute(name: string, plan: RoutePlan, replace = false): Promise<SavedRoute> {
+  async saveRoute(name: string, plan: AnyPlan, replace = false): Promise<SavedRoute> {
     const ack = await this.send('saveTemplate', { name, plan, replace }, COMMAND_TIMEOUT_MS, 'No reply from the bridge')
     const saved = parseSavedRoute(ack.template)
     if (!saved) throw new Error('The bridge didn’t save it')
@@ -475,6 +492,27 @@ export class BridgeConnection {
     const s = parseSchedule(ack.schedule)
     if (!s) throw new Error('The bridge didn’t schedule it')
     return s
+  }
+
+  /** A multi-drone mission to fly at set times: each part from where its drone is now. */
+  async scheduleMission(p: { name: string; plan: MultiPlan; spec: ScheduleSpec; parts: MissionPartRoute[] }): Promise<Schedule> {
+    const ack = await this.send('scheduleMission', p, COMMAND_TIMEOUT_MS, 'No reply from the bridge')
+    const s = parseSchedule(ack.schedule)
+    if (!s) throw new Error('The bridge didn’t schedule it')
+    return s
+  }
+
+  /** When each part of a multi-drone mission can start (seconds after the first) so none meets another. */
+  async checkMission(parts: { droneId: number; points: MissionItem[]; offsetS: number }[]): Promise<number[]> {
+    const ack = await this.send('checkMission', { parts }, COMMAND_TIMEOUT_MS, 'No reply from the bridge')
+    const starts = ack.startsS
+    if (!Array.isArray(starts) || !starts.every((n) => typeof n === 'number')) throw new Error('The bridge didn’t check it')
+    return starts as number[]
+  }
+
+  /** Turn a drone on (a simulated one; "px4" is refused for now) or off. */
+  setDroneEnabled(droneId: number, enabled: boolean, kind: 'simulation' | 'px4' = 'simulation'): Promise<unknown> {
+    return this.send('setDroneEnabled', { droneId, enabled, kind }, COMMAND_TIMEOUT_MS, 'No reply from the bridge')
   }
 
   pauseSchedule(scheduleId: number, paused: boolean): Promise<unknown> {
@@ -591,7 +629,7 @@ export class BridgeConnection {
         this._config = config
         this.configListeners.emit(config)
       }
-      const drones = msg.drones.map((d) => ({ id: d.id, name: d.name }))
+      const drones = msg.drones.map((d) => ({ id: d.id, name: d.name, enabled: d.enabled !== false }))
       if (JSON.stringify(drones) !== JSON.stringify(this._drones)) {
         this._drones = drones
         this.droneListeners.emit(drones)
@@ -721,7 +759,8 @@ export class DroneLink implements DroneSource {
 
   /** Every drone the bridge has, with where it is, for Claude's context. */
   fleetInfo(): ComposeDrone[] {
-    return this.conn.drones.map((d) => {
+    // Only the drones that are on: Claude plans for those.
+    return this.conn.drones.filter((d) => d.enabled).map((d) => {
       const s = this.conn.drone(d.id).latest
       return { id: d.id, name: d.name, inAir: s?.inAir ?? false, relAltM: Math.round(s?.relAltM ?? 0) }
     })

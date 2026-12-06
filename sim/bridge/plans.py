@@ -9,6 +9,10 @@ again, maybe on another drone, the app plans it afresh from that drone (routePla
 
 The app sends it with "flyRoute" ("plan") and "saveTemplate"; clean_plan keeps the known
 fields and checks them, so the database never holds anything else.
+
+A multi-drone mission (kind "multi", saved and scheduled) is 2 or 3 parts, each a plan for one
+drone and how long after the start that drone sets off ("offsetS"). Which drone flies each
+part is chosen when it's flown or scheduled.
 """
 
 import json
@@ -16,6 +20,9 @@ import math
 
 KINDS = ("route", "return")  # a planned route, or the Return button's flight home
 ENDINGS = ("hover", "land", "return")
+MAX_PARTS = 3
+MAX_OFFSET_S = 600.0
+SOURCES = ("saved", "history")  # a plan flown again: loaded from a saved mission, or the history
 MAX_STOPS = 400  # stops plus hidden detour and circle points
 MAX_LABEL_CHARS = 200
 MAX_TEXT_CHARS = 600
@@ -65,6 +72,8 @@ def clean_plan(raw) -> dict:
     """The plan with only its known fields, checked. Raises PlanError."""
     if not isinstance(raw, dict):
         raise PlanError("A plan is needed")
+    if raw.get("kind") == "multi":
+        return clean_multi(raw)
     stops = raw.get("stops")
     if not isinstance(stops, list) or len(stops) > MAX_STOPS:
         raise PlanError("Bad stops in the plan")
@@ -75,11 +84,49 @@ def clean_plan(raw) -> dict:
         "altM": _num(raw.get("altM"), 0, 1000),
         "text": _text(raw.get("text"), MAX_TEXT_CHARS),
     }
+    # Where it was loaded from to fly again, if it was: a saved mission or the history.
+    src = raw.get("source")
+    if isinstance(src, dict) and src.get("kind") in SOURCES:
+        plan["source"] = {"kind": src["kind"], "name": _text(src.get("name"), MAX_LABEL_CHARS)}
     if plan["kind"] == "route" and not any(not s.get("via") and not s.get("circle") for s in plan["stops"]):
         raise PlanError("A plan needs a stop")
     if len(json.dumps(plan)) > MAX_PLAN_BYTES:
         raise PlanError("That plan is too big")
     return plan
+
+
+def clean_multi(raw: dict) -> dict:
+    """A multi-drone mission's plan: its parts (each a route plan and a start offset), checked."""
+    parts = raw.get("parts")
+    if not isinstance(parts, list) or not 2 <= len(parts) <= MAX_PARTS:
+        raise PlanError(f"A multi-drone mission has 2 to {MAX_PARTS} parts")
+    out = []
+    for p in parts:
+        if not isinstance(p, dict) or not isinstance(p.get("plan"), dict) or p["plan"].get("kind") == "multi":
+            raise PlanError("Bad part in the mission")
+        plan = clean_plan(p["plan"])
+        if plan["kind"] != "route":
+            raise PlanError("Each part of a mission must be a planned mission")
+        plan.pop("source", None)
+        out.append({"plan": plan, "offsetS": _num(p.get("offsetS"), 0, MAX_OFFSET_S) or 0.0})
+    plan = {"kind": "multi", "parts": out, "text": _text(raw.get("text"), MAX_TEXT_CHARS)}
+    if len(json.dumps(plan)) > MAX_PLAN_BYTES:
+        raise PlanError("That plan is too big")
+    return plan
+
+
+def clean_group(raw) -> dict | None:
+    """flyRoute's "group": which multi-drone mission a route is part of, {"id", "name", "size", "part"}."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise PlanError("Bad mission group")
+    gid, size, part = _text(raw.get("id"), 64), raw.get("size"), raw.get("part")
+    if not gid or isinstance(size, bool) or not isinstance(size, int) or not 2 <= size <= MAX_PARTS:
+        raise PlanError("Bad mission group")
+    if isinstance(part, bool) or not isinstance(part, int) or not 0 <= part < size:
+        raise PlanError("Bad mission group")
+    return {"id": gid, "name": _text(raw.get("name"), 60), "size": size, "part": part}
 
 
 def plan_from_points(points: list[dict]) -> dict:
@@ -107,4 +154,6 @@ def plan_from_points(points: list[dict]) -> dict:
 
 def stop_names(plan: dict) -> list[str]:
     """The stops the pilot chose (not detour or circle points), for log lines."""
+    if plan.get("kind") == "multi":
+        return [" + ".join(stop_names(p["plan"])) for p in plan["parts"]]
     return [s["label"] for s in plan.get("stops", []) if not s.get("via") and not s.get("circle")]

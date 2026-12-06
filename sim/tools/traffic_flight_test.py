@@ -7,7 +7,8 @@ End-to-end test of keeping drones apart, with drones 2 and 3 (drone 1 is left al
 - Two drones sent at each other (fly-to, same height): one gives way, they never get close,
   and both still get where they were going.
 
-Uses the e2e-pilot test user (see bridge_test.py), and resets both drones at the end.
+Uses the e2e-pilot test user (see bridge_test.py), turns drones 2 and 3 on for the test if
+they're off (and back off after), and resets both drones at the end.
 
 The bridge and PX4 don't know about buildings (the app does), so every leg stays on an
 east-west line over Nathan Phillips Square that's clear at these heights: from 100 m west
@@ -82,6 +83,12 @@ async def main() -> None:
                 sys.exit("FAIL: pilot login (did you add the test users? see bridge_test.py)")
         d2, d3 = Client(ws2, 2), Client(ws3, 3)
         pumps = [asyncio.create_task(c.pump()) for c in (d2, d3)]
+        # Drones that are off refuse commands: turn them on for the test ("Add a drone").
+        await d2.until(lambda: d2.drones, 10, "the bridge status")
+        was_off = [d["id"] for d in d2.drones if d["id"] in (2, 3) and d.get("enabled") is False]
+        for i in was_off:
+            await d2.command("setDroneEnabled", droneId=i, enabled=True)
+        await d2.until(lambda: all(d.get("enabled", True) for d in d2.drones if d["id"] in (2, 3)), 10, "drones 2 and 3 on")
         for c in (d2, d3):
             await c.until(lambda c=c: c.px4_connected and c.state, 90, f"drone {c.drone_id} connected")
             if c.controller:
@@ -150,6 +157,8 @@ async def main() -> None:
         for c in (d2, d3):
             await c.until(lambda c=c: not c.state["armed"] and not c.state["inAir"], 60, f"drone {c.drone_id} reset")
             await c.command("release")
+        for i in was_off:
+            await d2.command("setDroneEnabled", droneId=i, enabled=False)
         for p in pumps:
             p.cancel()
     print("PASS")

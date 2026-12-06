@@ -32,6 +32,31 @@ class CleanPlanTest(unittest.TestCase):
         self.assertEqual(plan["stops"][1], {"lat": 43.651, "lon": -79.381, "label": "Stop", "via": True, "circle": True})
         self.assertEqual((plan["ending"], plan["altM"]), ("return", 45.0))
 
+    def test_keeps_where_a_plan_flown_again_came_from(self):
+        base = {"stops": [{"lat": 1, "lon": 2, "label": "A"}]}
+        self.assertEqual(plans.clean_plan({**base, "source": {"kind": "saved", "name": " Loop "}})["source"], {"kind": "saved", "name": "Loop"})
+        self.assertEqual(plans.clean_plan({**base, "source": {"kind": "history"}})["source"], {"kind": "history", "name": None})
+        self.assertNotIn("source", plans.clean_plan({**base, "source": {"kind": "elsewhere"}}))
+
+    def test_multi_drone_missions(self):
+        part = {"stops": [{"lat": 1, "lon": 2, "label": "A"}], "source": {"kind": "saved"}}
+        plan = plans.clean_plan({"kind": "multi", "parts": [{"plan": part}, {"plan": part, "offsetS": 30}], "text": "two"})
+        self.assertEqual(plan["kind"], "multi")
+        self.assertEqual([p["offsetS"] for p in plan["parts"]], [0.0, 30.0])
+        self.assertNotIn("source", plan["parts"][0]["plan"])
+        self.assertEqual(plans.stop_names(plan), ["A", "A"])
+        for bad in ({"kind": "multi", "parts": [{"plan": part}]}, {"kind": "multi", "parts": [{"plan": part}] * 4},
+                    {"kind": "multi", "parts": [{"plan": part}, {"plan": {"kind": "multi", "parts": []}}]}):
+            with self.assertRaises(plans.PlanError):
+                plans.clean_plan(bad)
+
+    def test_mission_groups(self):
+        self.assertEqual(plans.clean_group({"id": "m1", "name": "Pair", "size": 2, "part": 1}), {"id": "m1", "name": "Pair", "size": 2, "part": 1})
+        self.assertIsNone(plans.clean_group(None))
+        for bad in ({"id": "m1", "size": 2, "part": 2}, {"id": "", "size": 2, "part": 0}, {"id": "m", "size": 4, "part": 0}, "x"):
+            with self.assertRaises(plans.PlanError):
+                plans.clean_group(bad)
+
     def test_refuses_bad_plans(self):
         for bad in (None, {}, {"stops": "x"}, {"stops": [{"lat": 99, "lon": 0}]}, {"stops": [{"lat": 1, "lon": 2, "via": True}]},
                     {"stops": [{"lat": 1, "lon": 2}] * (plans.MAX_STOPS + 1)}):

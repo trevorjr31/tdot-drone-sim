@@ -137,6 +137,20 @@ class RouteConflictTest(unittest.TestCase):
         parked = {2: [(20.0, 0.0, HOME_ALT)], 3: [(-20.0, 0.0, HOME_ALT)]}
         self.assertIsNone(traffic.route_conflict(up, parked))
 
+    def test_mission_parts_start_so_they_never_meet(self):
+        # Part A flies north; part B crosses its path at the same time; part C goes off south.
+        b = traffic.route_timeline(FRAME, (-100.0, 100.0, HOME_ALT + 30), [point(100, 100, 30), point(400, 100, 30)], HOME_ALT, CONFIG)
+        c = traffic.route_timeline(FRAME, (50.0, 0.0, HOME_ALT + 30), [point(50, -200, 30)], HOME_ALT, CONFIG)
+        starts = traffic.mission_starts([self.mine, b, c], {}, [0, 0, 0])
+        self.assertEqual(starts[0], 0)
+        self.assertGreater(starts[1], 0)  # B waits for A
+        self.assertEqual(starts[2], 0)  # C is out of the way
+        self.assertIsNone(traffic.route_conflict(b, {1: self.mine}, starts[1]))
+        # A part's own offset is kept when it's clear.
+        self.assertEqual(traffic.mission_starts([self.mine, c], {}, [0, 30])[1], 30)
+        # A part through a drone hovering for good: no wait clears it.
+        self.assertEqual(traffic.mission_starts([c, self.mine], {9: [(0.0, 100.0, HOME_ALT + 30)]}, [0, 0]), 1)
+
     def test_timing_slack_grows_with_time(self):
         self.assertLess(traffic.slack_s(0), traffic.slack_s(300))
 

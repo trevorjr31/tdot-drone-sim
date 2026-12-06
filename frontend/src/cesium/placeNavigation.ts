@@ -2,13 +2,11 @@ import {
   Cartesian2,
   Cartesian3,
   Cartographic,
-  Color,
   Entity,
   GeocodeType,
   HeightReference,
   IonGeocodeProviderType,
   IonGeocoderService,
-  LabelStyle,
   Math as CesiumMath,
   Rectangle,
   ScreenSpaceEventType,
@@ -17,6 +15,7 @@ import {
   type Viewer,
 } from 'cesium'
 import { TORONTO_HOME } from '../config'
+import { addHtmlLabel, groundPoint, type HtmlLabel } from './htmlLabels'
 import type { BoundaryProps, FeatureCollection, NeighbourhoodProps, Position } from '../data/torontoData'
 import { bboxOf, distanceM, pointInRing } from '../places/geo'
 import { normalize, titleFor } from '../places/search'
@@ -53,6 +52,7 @@ export class PlaceNavigator implements MapApi {
   private neighbourhoodLayer?: CustomDataSource
   private boundaryRings: Ring[] = []
   private pin?: Entity
+  private pinLabel?: HtmlLabel
 
   constructor(viewer: Viewer) {
     this.viewer = viewer
@@ -174,10 +174,15 @@ export class PlaceNavigator implements MapApi {
   clearPin = () => {
     if (this.pin && !this.viewer.isDestroyed()) this.viewer.entities.remove(this.pin)
     this.pin = undefined
+    this.pinLabel?.remove()
+    this.pinLabel = undefined
   }
 
   private showPin(lon: number, lat: number, title: string) {
     this.clearPin()
+    // The title above the pin, as sharp HTML text (see htmlLabels.ts), on the surface there.
+    const at = groundPoint(this.viewer, lon, lat, [...this.viewer.entities.values])
+    this.pinLabel = addHtmlLabel(this.viewer, { position: at, text: title, offsetPx: MARKER_H + 6, className: 'map-label--place' })
     this.pin = this.viewer.entities.add({
       name: title,
       position: Cartesian3.fromDegrees(lon, lat),
@@ -189,18 +194,6 @@ export class PlaceNavigator implements MapApi {
         // Sit on whatever is there: Google mesh roofs/streets or terrain.
         heightReference: HeightReference.CLAMP_TO_GROUND,
         // Keep the pin visible even when a building is in front of it.
-        disableDepthTestDistance: Number.POSITIVE_INFINITY,
-      },
-      label: {
-        text: title,
-        font: '600 14px system-ui, sans-serif',
-        fillColor: Color.WHITE,
-        outlineColor: Color.fromCssColorString('#1d1d1f'),
-        outlineWidth: 3,
-        style: LabelStyle.FILL_AND_OUTLINE,
-        verticalOrigin: VerticalOrigin.BOTTOM,
-        pixelOffset: new Cartesian2(0, -(MARKER_H + 6)),
-        heightReference: HeightReference.CLAMP_TO_GROUND,
         disableDepthTestDistance: Number.POSITIVE_INFINITY,
       },
     })

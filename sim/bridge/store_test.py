@@ -132,6 +132,18 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(self.store.runs()[0]["result"], "interrupted")
         self.assertEqual(len(self.store.runs(limit=1)), 1)
 
+    def test_pages_of_runs_by_the_last_one_seen(self):
+        ids = [self.store.start_run(1, "Drone 1", "ann", PLAN, 1.0) for _ in range(5)]
+        first = self.store.runs(limit=2)
+        self.assertEqual([r["id"] for r in first], [ids[4], ids[3]])
+        last = first[-1]
+        # A run started meanwhile doesn't shift the older pages.
+        self.store.start_run(2, "Drone 2", "bob", PLAN, 1.0)
+        second = self.store.runs(limit=2, before=(last["startedAt"], last["id"]))
+        self.assertEqual([r["id"] for r in second], [ids[2], ids[1]])
+        third = self.store.runs(limit=2, before=(second[-1]["startedAt"], second[-1]["id"]))
+        self.assertEqual([r["id"] for r in third], [ids[0]])
+
 
 class TemplateTest(unittest.TestCase):
     def setUp(self):
@@ -204,6 +216,51 @@ class ScheduleTest(unittest.TestCase):
             self.store.set_schedule_enabled(sc["id"], True)
         with self.assertRaisesRegex(store.StoreError, "passed"):
             self.store.add_schedule("Past", 1, PLAN, self.points, 0.3, {"at": "12:00", "date": "2020-01-01"}, "ann")
+
+
+class MissionTest(unittest.TestCase):
+    def setUp(self):
+        self.store = store.Store(":memory:")
+
+    def tearDown(self):
+        self.store.close()
+
+    def test_settings(self):
+        self.assertEqual(self.store.setting("enabledDrones", [1]), [1])
+        self.store.set_setting("enabledDrones", [1, 3])
+        self.store.set_setting("enabledDrones", [1, 2])
+        self.assertEqual(self.store.setting("enabledDrones"), [1, 2])
+
+    def test_a_multi_drone_mission_is_one_history_entry(self):
+        lone = self.store.start_run(1, "Drone 1", "ann", PLAN, 1.0)
+        group = {"id": "m1", "name": "Pair", "size": 2}
+        a = self.store.start_run(1, "Drone 1", "ann", PLAN, 1.0, group={**group, "part": 0})
+        b = self.store.start_run(2, "Drone 2", "ann", PLAN, 1.0, group={**group, "part": 1})
+        later = self.store.start_run(3, "Drone 3", "bob", PLAN, 1.0)
+        runs = self.store.runs()
+        self.assertEqual([r["id"] for r in runs], [later, b, lone])
+        self.assertEqual([p["id"] for p in runs[1]["parts"]], [a, b])
+        self.assertEqual(runs[1]["group"], {"id": "m1", "name": "Pair", "size": 2, "part": 1})
+        # Pages count the mission once, and never split it.
+        first = self.store.runs(limit=2)
+        self.assertEqual([r["id"] for r in first], [later, b])
+        rest = self.store.runs(limit=2, before=(first[-1]["startedAt"], first[-1]["id"]))
+        self.assertEqual([r["id"] for r in rest], [lone])
+        # One drone's history lists its own runs.
+        self.assertEqual([r["id"] for r in self.store.runs(drone_id=2)], [b])
+
+    def test_a_multi_drone_schedule_keeps_its_parts(self):
+        pts = [{"lat": 43.65, "lon": -79.38, "relAltM": 30, "action": "takeoff"}]
+        parts = [{"droneId": 1, "plan": PLAN, "points": pts, "batteryNeeded": 0.3, "roof": None, "offsetS": 0},
+                 {"droneId": 3, "plan": PLAN, "points": pts, "batteryNeeded": 0.4, "roof": None, "offsetS": 20}]
+        multi = {"kind": "multi", "parts": [{"plan": PLAN, "offsetS": 0}, {"plan": PLAN, "offsetS": 20}], "text": None}
+        sc = self.store.add_schedule("Pair", 1, multi, pts, 0.3, {"at": "09:00", "days": [0, 1, 2, 3, 4, 5, 6]}, "ann", parts=parts)
+        self.assertEqual([(p["droneId"], p["offsetS"]) for p in sc["parts"]], [(1, 0), (3, 20)])
+        self.assertNotIn("points", sc["parts"][0])
+        self.assertEqual(self.store.schedule_parts(sc["id"]), parts)
+        single = self.store.add_schedule("One", 1, PLAN, pts, 0.3, {"at": "09:00", "days": [0]}, "ann")
+        self.assertIsNone(single["parts"])
+        self.assertIsNone(self.store.schedule_parts(single["id"]))
 
 
 class UpgradeTest(unittest.TestCase):

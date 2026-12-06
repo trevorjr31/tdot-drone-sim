@@ -21,7 +21,8 @@ Once logged in (drone messages carry "droneId", see "Drones" below):
                                 "route": {"id", "current", "total", "state", "startsInS"?}|null,  (see "Routes")
                                 "controller": str|null,                            (the pilot flying it)
                                 "traffic": {"with": n, "action": "climbing"|"holding"}|null,  (see "Traffic")
-                                "roof": {"name": str|null, "heightM": n}|null}, ...]}  (see "Roof landings")
+                                "roof": {"name": str|null, "heightM": n}|null,  (see "Roof landings")
+                                "enabled": bool}, ...]}  (turned on: see "Drones")
                    {"type": "state",  "droneId": n, "state": {...DroneState...}}   (RATE_HZ, each drone)
                    {"type": "ack",    "id": str, "ok": bool, "error": str|null, "plan"?: {...},  (plan: composeRoute)
                     "traffic"?: {"droneId": n, "atS": n, "waitS": n|null}}  (a flyRoute refused: see "Traffic")
@@ -35,14 +36,21 @@ Once logged in (drone messages carry "droneId", see "Drones" below):
                     "text"?: str, "context"?: {...},  (composeRoute: the pilot's words, see compose.py)
                     "routeId"?: str, "points"?: [...],  (flyRoute: the route's points, see route.py)
                     "waitS"?: n, "ignoreTraffic"?: bool,  (flyRoute: start later; skip the traffic check)
-                    "roof"?: {"name", "heightM"}}  (flyRoute: it ends by "landing" on this roof)
+                    "roof"?: {"name", "heightM"},  (flyRoute: it ends by "landing" on this roof)
+                    "group"?: {"id", "name", "size", "part"},  (flyRoute: part of a multi-drone mission)
+                    "enabled"?: bool, "kind"?: "simulation"|"px4"}  (setDroneEnabled: see "Drones")
                      Saved routes and schedules (store.py, schedule.py), no PX4 needed: "history"
-                     (viewers too) → "runs"; "templates" (viewers too) → "templates"; "saveTemplate"
+                     {droneId?, limit?, before?: {startedAt, id}} (viewers too) → "runs" (newest
+                     first; "before": the last run of the newer page), "more" (older ones left); "templates" (viewers too) → "templates"; "saveTemplate"
                      {name, plan, replace?}; "deleteTemplate" {templateId}; "schedules" (viewers too)
                      → "schedules", "timeZone"; "scheduleRoute" {droneId, name, plan, points,
                      batteryNeeded, spec, roof?}; "pauseSchedule" {scheduleId, paused}; "runSchedule"
                      {scheduleId} → "result" (started|skipped), "note" (fly it now, with the same
-                     checks); "deleteSchedule" {scheduleId}.
+                     checks); "deleteSchedule" {scheduleId}. Multi-drone missions (see "Missions"):
+                     "checkMission" {parts: [{droneId, points, offsetS}]} → "startsS"; "scheduleMission"
+                     {name, plan (kind "multi"), spec, parts: [{droneId, points, batteryNeeded, roof?,
+                     offsetS}]}. History runs carry "group" (null, or the mission they were part of);
+                     without droneId a mission's runs come as one entry (its newest) with "parts".
                    {"type": "velocity", "droneId": n, "forwardMs": n, "rightMs": n, "downMs": n, "yawRateDegS": n}
                      Keyboard flying: body-frame velocity, sent ~10 Hz while keys are held.
                      The bridge switches PX4 to offboard mode and streams the setpoint. If the
@@ -56,6 +64,22 @@ flies one by taking control first ("claim"); then only they can command it, unti
 it). A pilot may control several drones; a drone whose pilot is gone keeps flying whatever
 PX4 is doing (a route carries on), and its return path goes back to PX4's straight line,
 since nobody keeps it up to date. The sim config is shared by all the drones.
+
+Drones on and off: only the first drone is on to start with; a pilot turns another on
+("Add a drone" in the app: "setDroneEnabled" with enabled true, kind "simulation"; a real
+PX4 is refused for now) or off again (on the ground, flying no route, not flown by someone
+else). The setting is shared and kept in the store ("enabledDrones"). A drone that's off
+still runs (its PX4 and state carry on, and its status says "enabled": false; the app hides
+it), but every command for it is refused until it's turned on, and its schedules skip.
+
+Missions: a multi-drone mission (plans.py, kind "multi") has a part for each of 2 or 3
+drones, each a planned route and how long after the start it sets off. Which drone flies
+which part is chosen when it's flown or scheduled. "checkMission" says when each part can
+start (at least its offset) so that no part meets another, nor the drones flying now
+(traffic.py); the app then starts each part with flyRoute, waiting that long, all with the
+same "group". A scheduled one (stored with each part's drone and points) only flies if every
+one of its drones is on and passes the same checks as a single schedule; otherwise none fly,
+and each part is recorded as skipped, with why ("it needs 3 drones, only 2 are on").
 
 The state matches the frontend's DroneState (src/drone/types.ts) field for field.
 
@@ -169,7 +193,7 @@ import route
 import schedule
 import store
 import traffic
-from drone import RATE_HZ, Drone, TrafficConflict
+from drone import RATE_HZ, ROUTE_ACTIVE, Drone, TrafficConflict
 
 # The drones, "id:name:MAVLink address,…" (docker-compose.yml sets three).
 DRONES = os.environ.get("DRONES", "1:Drone 1:udpin://0.0.0.0:14540")
@@ -184,6 +208,7 @@ LOGIN_LOCK_S = 300.0
 SESSION_CHECK_S = 5.0
 AUTH_CLOSE_CODE = 4001  # closed because the session ended: log in again, don't just reconnect
 SCHEDULE_CHECK_S = 5.0  # how often due schedules are looked for
+PART_LETTERS = "ABC"  # a multi-drone mission's parts
 WS_HOST = os.environ.get("WS_HOST", "0.0.0.0")
 WS_PORT = int(os.environ.get("WS_PORT", "8765"))
 # Sim config (see module docstring): name → (type, min, max, default) for numbers,
@@ -307,6 +332,11 @@ class Bridge:
         # Claude, for routes described in words (None without an API key: the feature is off).
         self.ai = compose.make_client()
         self.drones: dict[int, Drone] = {i: Drone(self, i, name, url) for i, name, url in drones}
+        # Which drones are on ("Add a drone" in the app; shared by everyone). The first is always
+        # on. One that's off keeps its PX4 running, but the app hides it and it takes no commands.
+        self.first_id = min(self.drones)
+        saved = self.store.setting("enabledDrones", [self.first_id])
+        self.enabled: set[int] = {i for i in saved if i in self.drones} | {self.first_id}
         # Who controls each drone: {drone id: {"user": name, "awaySince": monotonic time or None}}.
         self.claims: dict[int, dict] = {}
         # Scheduled routes (schedule.py) that are due are started from watch_schedules.
@@ -343,7 +373,7 @@ class Bridge:
         drones = []
         for d in self.drones.values():
             claim = self.claims.get(d.id)
-            drones.append({**d.status(), "controller": claim["user"] if claim else None})
+            drones.append({**d.status(), "controller": claim["user"] if claim else None, "enabled": d.id in self.enabled})
         return json.dumps({"type": "status", "drones": drones, "config": self.config, "ai": self.ai is not None})
 
     def broadcast_status(self) -> None:
@@ -561,6 +591,8 @@ class Bridge:
         One run of a schedule: the checks, then the route (waiting for another drone if it must),
         or a skip. by_hand: "Fly it now" (the next time stays). Returns ("started"|"skipped", note).
         """
+        if sc.get("parts"):
+            return await self.run_mission_schedule(sc, now, by_hand)
         drone = self.drones.get(sc["droneId"])
         due = now if by_hand else sc["nextAt"] / 1000
         user = sc["createdBy"]
@@ -571,6 +603,8 @@ class Bridge:
             reason = f"there's no drone {sc['droneId']}"
         elif now - due > schedule.MISSED_AFTER_S:
             reason = f"missed: the bridge wasn't running at {schedule.clock(due)}"
+        elif drone.id not in self.enabled:
+            reason = f"{drone.name} is turned off"
         else:
             points = self.store.schedule_points(sc["id"])
             claim = self.claims.get(drone.id)
@@ -601,16 +635,181 @@ class Bridge:
         log.info("Scheduled route %r started on %s%s%s", sc["name"], name, " by hand" if by_hand else "", f" ({note})" if note else "")
         return "started", note
 
+    async def run_mission_schedule(self, sc: dict, now: float, by_hand: bool) -> tuple[str, str | None]:
+        """
+        One run of a multi-drone schedule: every part's drone must be on and pass the checks, or
+        none flies (skipped, in the history as one mission). Then each part starts its offset
+        after the first, later still if another drone is in the way.
+        """
+        parts = self.store.schedule_parts(sc["id"]) or []
+        due = now if by_hand else sc["nextAt"] / 1000
+        user = sc["createdBy"]
+        tag = {"id": sc["id"], "name": sc["name"]}
+        group = {"id": f"schedule-{sc['id']}-{int(due)}", "name": sc["name"], "size": len(parts)}
+        drones = [self.drones.get(p["droneId"]) for p in parts]
+        reason = None
+        if now - due > schedule.MISSED_AFTER_S:
+            reason = f"missed: the bridge wasn't running at {schedule.clock(due)}"
+        elif missing := [p["droneId"] for p, d in zip(parts, drones) if d is None]:
+            reason = f"there's no drone {missing[0]}"
+        elif off := [d for d in drones if d.id not in self.enabled]:
+            on = len(parts) - len(off)
+            names = " and ".join(d.name for d in off)
+            reason = f"it needs {len(parts)} drones, only {on} {'is' if on == 1 else 'are'} on ({names} {'is' if len(off) == 1 else 'are'} off)"
+        else:
+            for d, p in zip(drones, parts):
+                claim = self.claims.get(d.id)
+                controller = claim["user"] if claim and claim["user"] != user else None
+                if r := schedule.preflight(d.preflight_state(p["points"][0], p["batteryNeeded"], controller)):
+                    reason = f"{d.name}: {r}"
+                    break
+        if reason:
+            for i, (d, p) in enumerate(zip(drones, parts)):
+                name = d.name if d else f"Drone {p['droneId']}"
+                self.store.skipped_run(p["droneId"], name, user, p["plan"], d.s["battery"] if d else None, tag, reason, {**group, "part": i})
+            self.store.schedule_ran(sc["id"], due, "skipped", reason, now, advance=not by_hand)
+            log.info("Scheduled mission %r skipped: %s", sc["name"], reason)
+            for d in drones:
+                if d and d.id in self.enabled:
+                    self.broadcast_notice(d.id, f"Scheduled mission “{sc['name']}” skipped: {reason}")
+            return "skipped", reason
+        notes, started = [], 0
+        for i, (d, p) in enumerate(zip(drones, parts)):
+            msg = {"points": p["points"], "plan": p["plan"], "routeId": f"schedule-{sc['id']}-{int(due)}-{i}", "roof": p.get("roof"),
+                   "group": {**group, "part": i}, "waitS": p.get("offsetS") or 0}
+            try:
+                try:
+                    await d.fly_route(msg, user, tag)
+                except TrafficConflict as e:
+                    if not e.wait_s:
+                        raise
+                    await d.fly_route({**msg, "waitS": e.wait_s}, user, tag)
+                    notes.append(f"{d.name} waited for {self.drones[e.other_id].name}")
+                started += 1
+            except Exception as e:  # noqa: BLE001 - the others still fly
+                why = f"it couldn't start: {e}"
+                self.store.skipped_run(d.id, d.name, user, p["plan"], d.s["battery"], tag, why, {**group, "part": i})
+                notes.append(f"{d.name} didn't start: {e}")
+        note = "; ".join(notes) or None
+        result = "started" if started else "skipped"
+        self.store.schedule_ran(sc["id"], due, result, note, now, advance=not by_hand)
+        log.info("Scheduled mission %r %s (%d of %d drones)%s", sc["name"], result, started, len(parts), f": {note}" if note else "")
+        return result, note
+
+    def mission_parts(self, raw, on_ground: bool = False) -> list[dict]:
+        """A multi-drone mission's parts as the app sends them, checked: each a drone that's on, its points and offset."""
+        if not isinstance(raw, list) or not 2 <= len(raw) <= plans.MAX_PARTS:
+            raise ValueError(f"A multi-drone mission has 2 to {plans.MAX_PARTS} parts")
+        parts, seen = [], set()
+        for i, p in enumerate(raw):
+            if not isinstance(p, dict):
+                raise ValueError("Bad part in the mission")
+            d = self.drones.get(p.get("droneId"))
+            if d is None:
+                raise ValueError(f"Part {PART_LETTERS[i]}: unknown drone {p.get('droneId')}")
+            if d.id in seen:
+                raise ValueError(f"{d.name} has two parts: each part needs its own drone")
+            seen.add(d.id)
+            if d.id not in self.enabled:
+                raise ValueError(f"{d.name} is turned off: add it first")
+            if not d.have_position:
+                raise ValueError(f"No position for {d.name} yet")
+            s = d.s
+            if on_ground and s["inAir"]:
+                raise ValueError(f"Land {d.name} first: a scheduled mission starts from where it's on the ground")
+            points = route.parse_points(p.get("points"), {"lat": s["lat"], "lon": s["lon"], "inAir": s["inAir"]}, self.config["ceilingM"])
+            offset = p.get("offsetS") or 0
+            if isinstance(offset, bool) or not isinstance(offset, (int, float)) or not 0 <= offset <= plans.MAX_OFFSET_S:
+                raise ValueError(f"offsetS must be 0 to {plans.MAX_OFFSET_S:.0f} s")
+            parts.append({"drone": d, "points": points, "offsetS": float(offset), "raw": p})
+        return parts
+
+    def mission_starts(self, parts: list[dict], with_traffic: bool = True) -> list[float]:
+        """
+        When each part can start (seconds after the first) so no part meets another, nor (with
+        traffic) the other drones as they fly now. Raises ValueError if waiting can't clear one.
+        """
+        ids = {p["drone"].id for p in parts}
+        others = {d.id: d.timeline() for d in self.drones.values() if d.id not in ids and d.tracked} if with_traffic else {}
+        timelines = [p["drone"].route_timeline(p["points"]) for p in parts]
+        starts = traffic.mission_starts(timelines, others, [p["offsetS"] for p in parts])
+        if isinstance(starts, int):
+            p = parts[starts]
+            raise ValueError(
+                f"Part {PART_LETTERS[starts]} ({p['drone'].name}) would meet another drone however long it waited: change its path or height"
+            )
+        return starts
+
+    def add_mission_schedule(self, ws: ServerConnection, msg: dict) -> dict:
+        """A pilot scheduled a multi-drone mission: each part from where its drone is now, on the ground."""
+        plan = plans.clean_plan(msg.get("plan"))
+        if plan["kind"] != "multi":
+            raise ValueError("Only a multi-drone mission can be scheduled this way")
+        parts = self.mission_parts(msg.get("parts"), on_ground=True)
+        if len(parts) != len(plan["parts"]):
+            raise ValueError("The mission and its drones don't match")
+        stored = []
+        for i, p in enumerate(parts):
+            d, raw, pts = p["drone"], p["raw"], p["points"]
+            if pts[0]["action"] != "takeoff" or schedule.distance_m(d.s["lat"], d.s["lon"], pts[0]["lat"], pts[0]["lon"]) > schedule.START_RADIUS_M:
+                raise ValueError(f"Part {PART_LETTERS[i]} must take off from where {d.name} is")
+            need = raw.get("batteryNeeded")
+            if isinstance(need, bool) or not isinstance(need, (int, float)) or not 0 < need <= 1:
+                raise ValueError("batteryNeeded must be over 0 and at most 1")
+            stored.append({"droneId": d.id, "plan": plan["parts"][i]["plan"], "points": raw["points"], "batteryNeeded": float(need),
+                           "roof": route.parse_roof(raw.get("roof"), pts), "offsetS": p["offsetS"]})
+        # The parts against each other (other drones' flights now say nothing about later).
+        for s, start in zip(stored, self.mission_starts(parts, with_traffic=False)):
+            s["offsetS"] = start
+        spec = schedule.clean_spec(msg.get("spec"))
+        user = self.sessions[ws]["user"]["name"]
+        first = stored[0]
+        sc = self.store.add_schedule(msg.get("name"), first["droneId"], plan, first["points"], first["batteryNeeded"], spec, user,
+                                     first["roof"], parts=stored)
+        log.info("Scheduled mission %r on %s, %s, by %s", sc["name"], ", ".join(p["drone"].name for p in parts), schedule.describe(spec), user)
+        return sc
+
+    def set_drone_enabled(self, ws: ServerConnection, drone: Drone, on: bool, kind) -> None:
+        """Turn a drone on ("Add a drone": a simulated one; real PX4 isn't supported yet) or off."""
+        user = self.user_of(ws)["name"]
+        if on:
+            if kind == "px4":
+                raise ValueError("Real PX4 drones can't be added yet: add a simulated one")
+            if kind != "simulation":
+                raise ValueError("Add a simulated drone")
+            if drone.id in self.enabled:
+                return
+            self.enabled.add(drone.id)
+        else:
+            if drone.id == self.first_id:
+                raise ValueError(f"{drone.name} is always on")
+            if drone.id not in self.enabled:
+                return
+            if drone.s["inAir"] or (drone.route and drone.route["state"] in (*ROUTE_ACTIVE, "waiting")):
+                raise ValueError(f"Land {drone.name} first")
+            claim = self.claims.get(drone.id)
+            if claim and claim["user"] != user:
+                raise ValueError(f"{claim['user']} is flying {drone.name}")
+            self.enabled.discard(drone.id)
+            if claim:
+                self.release(drone, "turned off")
+        self.store.set_setting("enabledDrones", sorted(self.enabled))
+        log.info("%s turned %s %s", user, drone.name, "on" if on else "off")
+        self.broadcast_status()
+
     def add_schedule(self, ws: ServerConnection, drone: Drone | None, msg: dict) -> dict:
         """A pilot scheduled the route planned for a drone on the ground, from where it is."""
         if drone is None:
             raise ValueError(f"Unknown drone: {msg.get('droneId')}")
+        if drone.id not in self.enabled:
+            raise ValueError(f"{drone.name} is turned off: add it first")
         s = drone.s
         if not drone.have_position:
             raise ValueError(f"No position for {drone.name} yet")
         if s["inAir"]:
             raise ValueError(f"Land {drone.name} first: a scheduled mission starts from where it's on the ground")
         plan = plans.clean_plan(msg.get("plan"))
+        plan.pop("source", None)  # a schedule is its own mission, not "flown again"
         if plan["kind"] != "route":
             raise ValueError("Only a planned mission can be scheduled")
         points = route.parse_points(msg.get("points"), {"lat": s["lat"], "lon": s["lon"], "inAir": False}, self.config["ceilingM"])
@@ -672,7 +871,14 @@ class Bridge:
                 # Reading, for everyone logged in (viewers too).
                 drone_id = msg.get("droneId") if isinstance(msg.get("droneId"), int) else None
                 limit = msg.get("limit") if isinstance(msg.get("limit"), int) else 50
-                reply["runs"] = self.store.runs(limit, drone_id)
+                b = msg.get("before")
+                before = None
+                if isinstance(b, dict) and isinstance(b.get("startedAt"), int) and isinstance(b.get("id"), int):
+                    before = (b["startedAt"], b["id"])
+                # One more than asked for, to say whether there's an older page.
+                runs = self.store.runs(min(limit, store.HISTORY_LIMIT - 1) + 1, drone_id, before)
+                reply["runs"] = runs[: min(limit, store.HISTORY_LIMIT - 1)]
+                reply["more"] = len(runs) > len(reply["runs"])
             elif action == "templates":
                 reply["templates"] = self.store.templates()
             elif action == "schedules":
@@ -682,7 +888,8 @@ class Bridge:
                 raise ValueError("You're logged in as a viewer: you can watch, not fly")
             elif action == "saveTemplate":
                 plan = plans.clean_plan(msg.get("plan"))
-                if plan["kind"] != "route":
+                plan.pop("source", None)  # saved as its own mission
+                if plan["kind"] not in ("route", "multi"):
                     raise ValueError("Only a planned mission can be saved")
                 user = self.sessions[ws]["user"]["name"]
                 reply["template"] = self.store.save_template(msg.get("name"), plan, user, msg.get("replace") is True)
@@ -692,6 +899,11 @@ class Bridge:
                 log.info("Saved route %s deleted by %s", msg.get("templateId"), self.sessions[ws]["user"]["name"])
             elif action == "scheduleRoute":
                 reply["schedule"] = self.add_schedule(ws, drone, msg)
+            elif action == "scheduleMission":
+                reply["schedule"] = self.add_mission_schedule(ws, msg)
+            elif action == "checkMission":
+                # Planning, not flying: when each part can start so that none meets another.
+                reply["startsS"] = self.mission_starts(self.mission_parts(msg.get("parts")))
             elif action == "pauseSchedule":
                 reply["schedule"] = self.store.set_schedule_enabled(msg.get("scheduleId"), msg.get("paused") is not True)
                 log.info("Schedule %s %s by %s", msg.get("scheduleId"), "paused" if msg.get("paused") is True else "resumed",
@@ -719,6 +931,10 @@ class Bridge:
                     raise ValueError(f"Couldn't plan that: {e}") from None
             elif drone is None:
                 raise ValueError(f"Unknown drone: {msg.get('droneId')}")
+            elif action == "setDroneEnabled":
+                self.set_drone_enabled(ws, drone, msg.get("enabled") is True, msg.get("kind", "simulation"))
+            elif drone.id not in self.enabled:
+                raise ValueError(f"{drone.name} is turned off: add it first")
             elif action == "claim":
                 self.claim(ws, drone)
             elif action == "release":

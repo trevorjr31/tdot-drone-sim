@@ -2,7 +2,6 @@ import {
   CallbackPositionProperty,
   BoxGeometry,
   CallbackProperty,
-  Cartesian2,
   Cartesian3,
   Cartographic,
   Color,
@@ -14,7 +13,6 @@ import {
   GeometryInstance,
   HeadingPitchRoll,
   HeightReference,
-  LabelStyle,
   Math as CesiumMath,
   Matrix3,
   Matrix4,
@@ -23,16 +21,20 @@ import {
   Primitive,
   Quaternion,
   Transforms,
-  VerticalOrigin,
   type Entity,
   type Viewer,
 } from 'cesium'
+import { addHtmlLabel, groundPoint, type HtmlLabel } from '../cesium/htmlLabels'
 import { TORONTO_GEOID_OFFSET_M } from '../config'
 import { distanceM } from '../places/geo'
 import { crashState, type CrashSite } from './crash'
 import { lerpAngleDeg, StateBuffer } from './interpolate'
 import type { DroneSource, DroneState } from './types'
 import { droneColour } from './droneColours'
+
+/** How far above the drone (on screen) its name label sits, and a marker's above its ring. */
+const NAME_OFFSET_PX = 28
+const MARKER_LABEL_OFFSET_PX = 14
 
 /** Real quadcopter is ~0.5 m across; drawn larger so it's visible from the chase camera. */
 const VISUAL_SCALE = 4
@@ -175,6 +177,10 @@ export class DroneView {
   /** When (performance.now) the pose below was computed; recomputed once per frame. */
   private poseAt = -Infinity
   private hasPose = false
+  /** Shown at all: a drone that's turned off is hidden (see setVisible). */
+  private visible = true
+  /** The trail is shown (Settings → Flight trail). */
+  private trailShown = true
   /** Camera offset from the drone in its local east-north-up frame (metres). */
   private orbit: Cartesian3 | null = null
   /** Smoothed drone heading the orbit was last turned to. */
@@ -197,6 +203,7 @@ export class DroneView {
   /** The preview's path for the current frame. */
   private previewPath: Cartesian3[] = []
   private previewMarkers: Entity[] = []
+  private previewLabels: HtmlLabel[] = []
   private readonly cleanups: (() => void)[] = []
   private unsubscribeSource: (() => void) | undefined
   private source: DroneSource | undefined
@@ -233,6 +240,14 @@ export class DroneView {
 
     this.setSource(source)
     this.cleanups.push(viewer.scene.preRender.addEventListener(() => this.onFrame()))
+  }
+
+  /** Show or hide the drone and everything drawn for it (a drone that's turned off is hidden). */
+  setVisible(on: boolean) {
+    if (on === this.visible) return
+    this.visible = on
+    for (const e of this.previewMarkers) e.show = on
+    this.viewer.scene.requestRender()
   }
 
   /** Set where the drone's state comes from. Clears the trail. */
@@ -313,9 +328,15 @@ export class DroneView {
     this.previewPath = []
     this.poseAt = -Infinity
     for (const e of this.previewMarkers) this.viewer.entities.remove(e)
-    this.previewMarkers = (preview?.markers ?? []).map((m, i) =>
-      this.viewer.entities.add({ id: this.eid(`drone-route-stop-${i}`), ...markerGraphics(m.lat, m.lon, m.label, this.colour) }),
+    for (const l of this.previewLabels) l.remove()
+    const markers = preview?.markers ?? []
+    this.previewMarkers = markers.map((m, i) =>
+      this.viewer.entities.add({ id: this.eid(`drone-route-stop-${i}`), ...markerGraphics(m.lat, m.lon, this.colour) }),
     )
+    this.previewLabels = markers.map((m) => {
+      const at = this.markerPoint(m.lon, m.lat)
+      return addHtmlLabel(this.viewer, { position: () => (this.visible ? at() : undefined), text: m.label, offsetPx: MARKER_LABEL_OFFSET_PX })
+    })
   }
 
   onTargetChange(listener: (t: FlyToTarget | null) => void) {
@@ -324,8 +345,7 @@ export class DroneView {
   }
 
   setTrailVisible(show: boolean) {
-    const trail = this.others.find((e) => e.id === this.eid('drone-trail'))
-    if (trail) trail.show = show
+    this.trailShown = show
   }
 
   clearTrail() {
@@ -341,6 +361,7 @@ export class DroneView {
     if (!this.viewer.isDestroyed()) {
       if (this.follow) this.viewer.camera.lookAtTransform(Matrix4.IDENTITY) // release the camera
       for (const e of [...this.others, ...this.previewMarkers]) this.viewer.entities.remove(e)
+      for (const l of this.previewLabels) l.remove()
       for (const p of this.modelPrimitives()) {
         MODEL_PRIMITIVES.delete(p)
         this.viewer.scene.primitives.remove(p)
@@ -414,8 +435,9 @@ export class DroneView {
 
     this.updatePose()
     const state = this.current
-    for (const p of this.modelPrimitives()) p.show = this.hasPose
-    for (const e of this.others) if (e.id !== this.eid('drone-trail')) e.show = this.hasPose
+    const shown = this.hasPose && this.visible
+    for (const p of this.modelPrimitives()) p.show = shown
+    for (const e of this.others) e.show = e.id === this.eid('drone-trail') ? this.visible && this.trailShown : shown
     if (!state) {
       // No data (e.g. PX4 selected but not running): clear the HUD rather than show stale numbers.
       if (now - this.lastHudAt >= HUD_INTERVAL_MS) {
@@ -785,24 +807,20 @@ export class DroneView {
   }
 
   /** The drone's name floating above it, to tell several apart. */
+  /** The drone's name over it (an HTML label: see htmlLabels.ts). */
   private buildNameLabel(name: () => string) {
-    this.others.push(
-      this.viewer.entities.add({
-        id: this.eid('drone-name'),
-        position: new CallbackPositionProperty(() => (this.poseFor() ? this.dronePosition : undefined), false),
-        label: {
-          text: new CallbackProperty(name, false),
-          font: '600 13px system-ui, sans-serif',
-          fillColor: Color.WHITE,
-          outlineColor: Color.BLACK.withAlpha(0.8),
-          outlineWidth: 3,
-          style: LabelStyle.FILL_AND_OUTLINE,
-          verticalOrigin: VerticalOrigin.BOTTOM,
-          pixelOffset: new Cartesian2(0, -28),
-          disableDepthTestDistance: Number.POSITIVE_INFINITY,
-        },
-      }),
-    )
+    const label = addHtmlLabel(this.viewer, {
+      position: () => (this.visible && this.poseFor() ? this.dronePosition : undefined),
+      text: name,
+      offsetPx: NAME_OFFSET_PX,
+    })
+    this.cleanups.push(label.remove)
+  }
+
+  /** Where a marker's label goes: on the surface at lon/lat, at home's ground height until that's sampled. */
+  private markerPoint(lon: number, lat: number): () => Cartesian3 | undefined {
+    const home = this.current?.home.altAmslM
+    return groundPoint(this.viewer, lon, lat, this.notGround(), home === undefined ? undefined : home + TORONTO_GEOID_OFFSET_M)
   }
 
   /** A destination ring + label on the ground, and a dashed line from the drone to it at the drone's height. */
@@ -815,7 +833,23 @@ export class DroneView {
   ) {
     const colour = Color.fromCssColorString(css)
     const entities = this.viewer.entities
-    const marker = markerGraphics(0, 0, '', css)
+    const marker = markerGraphics(0, 0, css)
+    // The label's point on the surface, sampled again only when the target moves.
+    let at: { lat: number; lon: number; point: () => Cartesian3 | undefined } | null = null
+    const label = addHtmlLabel(this.viewer, {
+      position: () => {
+        const t = get()
+        if (!t || !this.visible || !this.hasPose) return undefined
+        if (!at || at.lat !== t.lat || at.lon !== t.lon) at = { lat: t.lat, lon: t.lon, point: this.markerPoint(t.lon, t.lat) }
+        return at.point()
+      },
+      text: () => {
+        const t = get()
+        return t ? `${prefix}: ${t.label}` : ''
+      },
+      offsetPx: MARKER_LABEL_OFFSET_PX,
+    })
+    this.cleanups.push(label.remove)
     this.others.push(
       entities.add({
         id: this.eid(id),
@@ -824,13 +858,6 @@ export class DroneView {
           return t ? Cartesian3.fromDegrees(t.lon, t.lat) : undefined
         }, false),
         point: marker.point,
-        label: {
-          ...marker.label,
-          text: new CallbackProperty(() => {
-            const t = get()
-            return t ? `${prefix}: ${t.label}` : ''
-          }, false),
-        },
       }),
       entities.add({
         id: this.eid(`${id}-line`),
@@ -854,8 +881,8 @@ function previewPath(p: RoutePreview, state: DroneState, dronePosition: Cartesia
   return p.fromDrone ? [Cartesian3.clone(dronePosition), ...path] : path
 }
 
-/** A ring on the ground with a label above it (fly-to target, route stops). */
-function markerGraphics(lat: number, lon: number, label: string, css: string) {
+/** A ring on the ground (fly-to target, route stops); its label is HTML (see markerPoint). */
+function markerGraphics(lat: number, lon: number, css: string) {
   const colour = Color.fromCssColorString(css)
   return {
     position: Cartesian3.fromDegrees(lon, lat),
@@ -864,18 +891,6 @@ function markerGraphics(lat: number, lon: number, label: string, css: string) {
       color: colour.withAlpha(0.25),
       outlineColor: colour,
       outlineWidth: 3,
-      heightReference: HeightReference.CLAMP_TO_GROUND,
-      disableDepthTestDistance: Number.POSITIVE_INFINITY,
-    },
-    label: {
-      text: label,
-      font: '600 13px system-ui, sans-serif',
-      fillColor: Color.WHITE,
-      outlineColor: Color.fromCssColorString('#1d1d1f'),
-      outlineWidth: 3,
-      style: LabelStyle.FILL_AND_OUTLINE,
-      verticalOrigin: VerticalOrigin.BOTTOM,
-      pixelOffset: new Cartesian2(0, -14),
       heightReference: HeightReference.CLAMP_TO_GROUND,
       disableDepthTestDistance: Number.POSITIVE_INFINITY,
     },

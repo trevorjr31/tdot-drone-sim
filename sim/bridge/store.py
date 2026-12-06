@@ -131,6 +131,17 @@ MIGRATIONS = [
     """
     ALTER TABLE schedules ADD COLUMN roof TEXT;
     """,
+    # Settings shared by everyone (which drones are on), multi-drone missions: the runs of
+    # one mission share a group, and a multi-drone schedule keeps its parts (JSON).
+    """
+    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    ALTER TABLE runs ADD COLUMN group_id TEXT;
+    ALTER TABLE runs ADD COLUMN group_name TEXT;
+    ALTER TABLE runs ADD COLUMN group_size INTEGER;
+    ALTER TABLE runs ADD COLUMN group_part INTEGER;
+    CREATE INDEX runs_group ON runs(group_id);
+    ALTER TABLE schedules ADD COLUMN parts TEXT;
+    """,
 ]
 MAX_TEMPLATE_NAME_CHARS = 60
 MAX_TEMPLATES = 500
@@ -299,29 +310,47 @@ class Store:
         if isinstance(token, str):
             self.db.execute("DELETE FROM sessions WHERE token_hash = ?", (_token_hash(token),))
 
+    # --- settings -----------------------------------------------------------------
+
+    def setting(self, key: str, default=None):
+        r = self.db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return json.loads(r["value"]) if r else default
+
+    def set_setting(self, key: str, value) -> None:
+        self.db.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (key, json.dumps(value)))
+
     # --- route history -----------------------------------------------------------
 
     def start_run(
-        self, drone_id: int, drone_name: str, user: str, plan: dict, battery: float | None, schedule: dict | None = None
+        self, drone_id: int, drone_name: str, user: str, plan: dict, battery: float | None, schedule: dict | None = None,
+        group: dict | None = None,
     ) -> int:
-        """A route (or flight home) started: its row, open until finish_run. `schedule`: {"id", "name"} if one started it."""
+        """
+        A route (or flight home) started: its row, open until finish_run. `schedule`: {"id", "name"}
+        if one started it; `group`: {"id", "name", "size", "part"} if it's part of a multi-drone mission.
+        """
         cur = self.db.execute(
-            """INSERT INTO runs (drone_id, drone_name, user, kind, plan, started_at, battery_start, schedule_id, schedule_name)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO runs (drone_id, drone_name, user, kind, plan, started_at, battery_start, schedule_id, schedule_name,
+                                 group_id, group_name, group_size, group_part)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (drone_id, drone_name, user, plan.get("kind", "route"), json.dumps(plan), time.time(), battery,
-             schedule and schedule["id"], schedule and schedule["name"]),
+             schedule and schedule["id"], schedule and schedule["name"], *_group_values(group)),
         )
         return cur.lastrowid
 
-    def skipped_run(self, drone_id: int, drone_name: str, user: str, plan: dict, battery: float | None, schedule: dict, note: str) -> int:
+    def skipped_run(
+        self, drone_id: int, drone_name: str, user: str, plan: dict, battery: float | None, schedule: dict, note: str,
+        group: dict | None = None,
+    ) -> int:
         """A scheduled route that couldn't start: in the history, with why."""
         now = time.time()
         return self.db.execute(
             """INSERT INTO runs (drone_id, drone_name, user, kind, plan, started_at, ended_at, result, note,
-                                 battery_start, battery_end, schedule_id, schedule_name)
-               VALUES (?, ?, ?, ?, ?, ?, ?, 'skipped', ?, ?, ?, ?, ?)""",
+                                 battery_start, battery_end, schedule_id, schedule_name, group_id, group_name, group_size, group_part)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'skipped', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (drone_id, drone_name, user, plan.get("kind", "route"), json.dumps(plan), now, now, note, battery, battery,
-             schedule["id"], schedule["name"]),
+             schedule["id"], schedule["name"], *_group_values(group)),
         ).lastrowid
 
     def finish_run(self, run_id: int, result: str, distance_m: float, battery: float | None, note: str | None = None) -> None:
@@ -337,31 +366,64 @@ class Store:
             "UPDATE runs SET ended_at = started_at, result = 'interrupted', note = 'the bridge restarted' WHERE ended_at IS NULL"
         ).rowcount
 
-    def runs(self, limit: int = 50, drone_id: int | None = None) -> list[dict]:
-        """The latest runs, newest first."""
+    def runs(self, limit: int = 50, drone_id: int | None = None, before: tuple[int, int] | None = None) -> list[dict]:
+        """
+        The latest runs, newest first. `before`: (startedAt in ms, id) of the last run of the
+        page before, for the next (older) page: unlike an offset, runs started meanwhile
+        don't shift it.
+
+        A multi-drone mission is one entry (unless only one drone's runs are asked for): its
+        newest run, with "parts", every run of the mission by part, so a page never splits it.
+        """
         limit = max(1, min(HISTORY_LIMIT, int(limit)))
-        where, args = ("WHERE drone_id = ?", (drone_id,)) if drone_id is not None else ("", ())
+        conditions, args = [], []
+        if drone_id is not None:
+            conditions.append("drone_id = ?")
+            args.append(drone_id)
+        if before is not None:
+            # started_at is stored in seconds; the app has it in whole ms (see below).
+            conditions.append("(CAST(ROUND(started_at * 1000) AS INTEGER) < ? OR (CAST(ROUND(started_at * 1000) AS INTEGER) = ? AND id < ?))")
+            args += [before[0], before[0], before[1]]
+        grouped = drone_id is None
+        if grouped:
+            conditions.append(
+                """(group_id IS NULL OR NOT EXISTS (SELECT 1 FROM runs g WHERE g.group_id = runs.group_id
+                   AND (g.started_at > runs.started_at OR (g.started_at = runs.started_at AND g.id > runs.id))))"""
+            )
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         rows = self.db.execute(f"SELECT * FROM runs {where} ORDER BY started_at DESC, id DESC LIMIT ?", (*args, limit))
-        return [
-            {
-                "id": r["id"],
-                "droneId": r["drone_id"],
-                "droneName": r["drone_name"],
-                "user": r["user"],
-                "kind": r["kind"],
-                "plan": json.loads(r["plan"]),
-                "startedAt": int(r["started_at"] * 1000),
-                "endedAt": int(r["ended_at"] * 1000) if r["ended_at"] is not None else None,
-                "result": r["result"],
-                "note": r["note"],
-                "distanceM": r["distance_m"],
-                "batteryStart": r["battery_start"],
-                "batteryEnd": r["battery_end"],
-                "scheduleId": r["schedule_id"],
-                "scheduleName": r["schedule_name"],
-            }
-            for r in rows
-        ]
+        out = [self._run_row(r) for r in rows]
+        groups = [r["group"]["id"] for r in out if r["group"]]
+        if grouped and groups:
+            parts: dict[str, list[dict]] = {}
+            marks = ",".join("?" * len(groups))
+            for m in self.db.execute(f"SELECT * FROM runs WHERE group_id IN ({marks}) ORDER BY group_part, id", groups):
+                parts.setdefault(m["group_id"], []).append(self._run_row(m))
+            for r in out:
+                if r["group"]:
+                    r["parts"] = parts.get(r["group"]["id"], [])
+        return out
+
+    def _run_row(self, r) -> dict:
+        return {
+            "id": r["id"],
+            "droneId": r["drone_id"],
+            "droneName": r["drone_name"],
+            "user": r["user"],
+            "kind": r["kind"],
+            "plan": json.loads(r["plan"]),
+            "startedAt": int(round(r["started_at"] * 1000)),
+            "endedAt": int(r["ended_at"] * 1000) if r["ended_at"] is not None else None,
+            "result": r["result"],
+            "note": r["note"],
+            "distanceM": r["distance_m"],
+            "batteryStart": r["battery_start"],
+            "batteryEnd": r["battery_end"],
+            "scheduleId": r["schedule_id"],
+            "scheduleName": r["schedule_name"],
+            "group": {"id": r["group_id"], "name": r["group_name"], "size": r["group_size"], "part": r["group_part"]}
+            if r["group_id"] else None,
+        }
 
     # --- templates (named plans) -------------------------------------------------
 
@@ -414,9 +476,14 @@ class Store:
     # --- schedules (schedule.py) ---------------------------------------------------
 
     def add_schedule(
-        self, name, drone_id: int, plan: dict, points: list, battery_needed: float, spec: dict, user: str, roof: dict | None = None
+        self, name, drone_id: int, plan: dict, points: list, battery_needed: float, spec: dict, user: str, roof: dict | None = None,
+        parts: list[dict] | None = None,
     ) -> dict:
-        """A route to fly at set times (spec, checked by schedule.clean_spec): refused if it never would."""
+        """
+        A route to fly at set times (spec, checked by schedule.clean_spec): refused if it never would.
+        `parts`: a multi-drone mission's, each {"droneId", "plan", "points", "batteryNeeded", "roof",
+        "offsetS"} (then drone_id, points and so on are its first part's).
+        """
         name = self.check_template_name(name)
         next_at = schedule.next_after(spec, time.time())
         if next_at is None:
@@ -424,10 +491,10 @@ class Store:
         if self.db.execute("SELECT COUNT(*) FROM schedules").fetchone()[0] >= schedule.MAX_SCHEDULES:
             raise StoreError(f"There are already {schedule.MAX_SCHEDULES} schedules: delete some first")
         schedule_id = self.db.execute(
-            """INSERT INTO schedules (name, drone_id, plan, points, battery_needed, spec, next_at, created_by, created_at, roof)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO schedules (name, drone_id, plan, points, battery_needed, spec, next_at, created_by, created_at, roof, parts)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (name, drone_id, json.dumps(plan), json.dumps(points), battery_needed, json.dumps(spec), next_at, user, time.time(),
-             json.dumps(roof) if roof else None),
+             json.dumps(roof) if roof else None, json.dumps(parts) if parts else None),
         ).lastrowid
         return self.schedule(schedule_id)
 
@@ -447,6 +514,8 @@ class Store:
             "lastResult": r["last_result"],
             "lastNote": r["last_note"],
             "roof": json.loads(r["roof"]) if r["roof"] else None,
+            # A multi-drone mission's parts, without their mission points (schedule_parts has them).
+            "parts": [{k: v for k, v in p.items() if k != "points"} for p in json.loads(r["parts"])] if r["parts"] else None,
         }
 
     def schedule(self, schedule_id) -> dict:
@@ -462,6 +531,10 @@ class Store:
 
     def schedule_points(self, schedule_id: int) -> list:
         return json.loads(self.db.execute("SELECT points FROM schedules WHERE id = ?", (schedule_id,)).fetchone()["points"])
+
+    def schedule_parts(self, schedule_id: int) -> list[dict] | None:
+        r = self.db.execute("SELECT parts FROM schedules WHERE id = ?", (schedule_id,)).fetchone()
+        return json.loads(r["parts"]) if r and r["parts"] else None
 
     def due_schedules(self, now: float) -> list[dict]:
         rows = self.db.execute("SELECT * FROM schedules WHERE enabled = 1 AND next_at IS NOT NULL AND next_at <= ? ORDER BY next_at", (now,))
@@ -497,3 +570,9 @@ class Store:
     def delete_schedule(self, schedule_id) -> None:
         if not isinstance(schedule_id, int) or not self.db.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,)).rowcount:
             raise StoreError("No such schedule")
+
+
+def _group_values(group: dict | None) -> tuple:
+    if not group:
+        return (None, None, None, None)
+    return (group["id"], group["name"], group["size"], group["part"])

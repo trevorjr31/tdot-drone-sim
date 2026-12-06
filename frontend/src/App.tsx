@@ -6,7 +6,8 @@ import { GeofenceInfo } from './components/GeofenceInfo'
 import { LoginScreen } from './components/LoginScreen'
 import { SimSettings } from './components/SimSettings'
 import { LayerList } from './components/LayerList'
-import { SettingsMenu, SettingsSection } from './components/SettingsMenu'
+import { SettingsMenu, SettingsSection, TopMenu, TopMenus } from './components/SettingsMenu'
+import { AddDrone } from './components/AddDrone'
 import { DronePicker } from './components/DronePicker'
 import { FleetPlan } from './components/FleetPlan'
 import { RouteLibrary } from './components/RouteLibrary'
@@ -14,6 +15,7 @@ import type { DroneView } from './drone/droneView'
 import { useDrone } from './drone/useDrone'
 import { useFleet } from './drone/useFleet'
 import { useFleetPlan, useFleetSlots } from './drone/useFleetPlan'
+import { droneColour } from './drone/droneColours'
 import { useRouteLibrary } from './drone/useRouteLibrary'
 import { SearchBox } from './components/SearchBox'
 import type { MapApi } from './places/types'
@@ -41,7 +43,7 @@ function App() {
   const fleet = useFleet()
   const [droneViews, setDroneViews] = useState<DroneView[]>([])
   // A route described in words for several drones: each drone's part in its own planner.
-  const fleetPlan = useFleetPlan()
+  const fleetPlan = useFleetPlan(fleet.connection)
   const map = { pickLocation: mapApi?.pickLocation, searchPlace: mapApi?.searchGoogle, onFleetPlan: fleetPlan.onFleetPlan }
   const { links, selectedId } = fleet
   const d1 = useDrone({ link: links[0], active: selectedId === 1, droneView: droneViews[0] ?? null, ...map })
@@ -50,6 +52,23 @@ function App() {
   const slots = [d1, d2, d3]
   useFleetSlots(fleetPlan, slots)
   const drone = slots[selectedId - 1] ?? d1
+
+  // Drones that are off are hidden everywhere; "Add a drone" turns the next one on.
+  const canFly = fleet.auth.user?.role === 'pilot'
+  const offDrones = fleet.all.filter((d) => !d.enabled)
+  const { setEnabled, select } = fleet
+  const addDrone = useCallback(
+    async (id: number) => {
+      await setEnabled(id, true)
+      select(id)
+    },
+    [setEnabled, select],
+  )
+  const onIds = fleet.drones.map((d) => d.id).join()
+  useEffect(() => {
+    const on = new Set(onIds.split(',').map(Number))
+    droneViews.forEach((v, i) => v.setVisible(!onIds || on.has(i + 1)))
+  }, [droneViews, onIds])
 
   // Saved routes and the history (fetched while the card is open).
   const [libraryOpen, setLibraryOpen] = useState(false)
@@ -118,7 +137,7 @@ function App() {
         onDroneViews={setDroneViews}
       />
       <aside className="sidebar">
-        {fleet.drones.length > 1 && (
+        {(fleet.drones.length > 1 || (canFly && offDrones.length > 0)) && (
           <DronePicker
             drones={fleet.drones.map((d) => {
               const slot = slots[d.id - 1]
@@ -137,7 +156,9 @@ function App() {
             })}
             selectedId={selectedId}
             onSelect={fleet.select}
-          />
+          >
+            {canFly && <AddDrone variant="tile" off={offDrones} onAdd={addDrone} />}
+          </DronePicker>
         )}
         {fleetPlan.plan && (
           <FleetPlan
@@ -151,111 +172,195 @@ function App() {
                 compose: p.compose,
                 stops: p.routeStops.length,
                 estimate: p.routeEstimate,
+                inAir: slot.panel.inAir,
                 controller: slot.controller,
                 mine: slot.mine,
                 result: fleetPlan.plan?.results[id],
               }
             })}
+            timeZone={library.timeZone}
+            canEdit={canFly}
             onSelect={fleet.select}
             onStartAll={() => void fleetPlan.startAll()}
+            onSchedule={async (name, spec) => {
+              const s = await fleetPlan.scheduleAll(name, spec)
+              await library.refresh()
+              return s
+            }}
+            onSave={async (name) => {
+              const m = fleetPlan.mission()
+              if (typeof m === 'string') throw new Error(m)
+              return library.save(name, m)
+            }}
             onCancel={fleetPlan.cancel}
             onClose={fleetPlan.close}
           />
         )}
         <DronePanel {...drone.panel} routeSearch={<SearchBox api={searchApi} />} />
-        <RouteLibrary
-          open={libraryOpen}
-          onToggle={() => setLibraryOpen((o) => !o)}
-          saved={library.saved}
-          runs={library.runs}
-          schedules={library.schedules}
-          timeZone={library.timeZone}
-          error={library.error}
-          droneName={viewedName}
-          loadBlocked={loadBlocked}
-          onLoad={(plan, from) => drone.library.loadPlan(plan, from)}
-          planned={drone.library.plannedRoute}
-          scheduleBlocked={scheduleBlocked}
-          canEdit={fleet.auth.user?.role === 'pilot'}
-          onSave={library.save}
-          onDelete={library.remove}
-          onSchedule={async (name, spec) => {
-            const s = await drone.library.schedule(name, spec)
-            await library.refresh()
-            return s
-          }}
-          onPauseSchedule={library.pauseSchedule}
-          onRunSchedule={library.runSchedule}
-          onDeleteSchedule={library.removeSchedule}
-          droneNameOf={(id) => fleet.drones.find((d) => d.id === id)?.name ?? `Drone ${id}`}
-        />
       </aside>
-      <SettingsMenu>
-        {fleet.auth.user && (
-          <SettingsSection title="Account">
-            <div className="account">
-              <span className="account__who">
-                {fleet.auth.user.name} <span className="account__role">· {fleet.auth.user.role}</span>
-              </span>
-              <button type="button" className="btn btn--small" onClick={fleet.auth.logout}>
-                Log out
-              </button>
-            </div>
+      <TopMenus>
+        <TopMenu
+          label="Missions"
+          text="Missions"
+          open={libraryOpen}
+          onOpenChange={setLibraryOpen}
+          menuClassName="missions-menu"
+          icon={
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden>
+              <path
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M6 19a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM18 9a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM8 17h7a3 3 0 0 0 0-6H9a3 3 0 0 1 0-6h7"
+              />
+            </svg>
+          }
+        >
+          <RouteLibrary
+            saved={library.saved}
+            runs={library.runs}
+            history={library.history}
+            schedules={library.schedules}
+            timeZone={library.timeZone}
+            error={library.error}
+            droneName={viewedName}
+            loadBlocked={loadBlocked}
+            onLoad={(plan, from, source) => {
+              if (drone.library.loadPlan(plan, from, source)) setLibraryOpen(false)
+            }}
+            planned={drone.library.plannedRoute}
+            scheduleBlocked={scheduleBlocked}
+            canEdit={fleet.auth.user?.role === 'pilot'}
+            onSave={library.save}
+            enabledDrones={fleet.drones}
+            onLoadMission={(plan, name, droneIds) => {
+              try {
+                fleetPlan.loadMission(plan, name, droneIds)
+              } catch (e) {
+                return e instanceof Error ? e.message : String(e)
+              }
+              fleet.select(droneIds[0])
+              setLibraryOpen(false)
+              return null
+            }}
+            onDelete={library.remove}
+            onSchedule={async (name, spec) => {
+              const s = await drone.library.schedule(name, spec)
+              await library.refresh()
+              return s
+            }}
+            onPauseSchedule={library.pauseSchedule}
+            onRunSchedule={library.runSchedule}
+            onDeleteSchedule={library.removeSchedule}
+            droneNameOf={(id) => fleet.drones.find((d) => d.id === id)?.name ?? `Drone ${id}`}
+          />
+        </TopMenu>
+        <SettingsMenu>
+          {fleet.auth.user && (
+            <SettingsSection title="Account">
+              <div className="account">
+                <span className="account__who">
+                  {fleet.auth.user.name} <span className="account__role">· {fleet.auth.user.role}</span>
+                </span>
+                <button type="button" className="btn btn--small" onClick={fleet.auth.logout}>
+                  Log out
+                </button>
+              </div>
+            </SettingsSection>
+          )}
+          {fleet.all.length > 1 && (
+            <SettingsSection title="Drones">
+              <ul className="drone-list">
+                {fleet.drones.map((d) => {
+                  const slot = slots[d.id - 1]
+                  const busy = slot.panel.inAir || slot.library.autopilot
+                  const others = slot.controller && !slot.mine
+                  return (
+                    <li key={d.id} className="drone-list__row">
+                      <span className="layer-row__swatch" style={{ background: droneColour(d.id) }} aria-hidden />
+                      <span className="drone-list__name">{d.name}</span>
+                      {d.id === fleet.all[0]?.id ? (
+                        <span className="drone-list__note">Always on</span>
+                      ) : (
+                        canFly && (
+                          <button
+                            type="button"
+                            className="btn btn--small"
+                            disabled={busy || !!others}
+                            title={busy ? `Land ${d.name} first` : others ? `${slot.controller} is flying it` : `Hide ${d.name}; add it again any time`}
+                            onClick={() => void setEnabled(d.id, false).catch((e) => window.alert(e instanceof Error ? e.message : String(e)))}
+                          >
+                            Turn off
+                          </button>
+                        )
+                      )}
+                    </li>
+                  )
+                })}
+              </ul>
+              {canFly && offDrones.length > 0 && (
+                <div className="drone-list__add">
+                  <AddDrone variant="button" off={offDrones} onAdd={addDrone} />
+                </div>
+              )}
+            </SettingsSection>
+          )}
+          <SettingsSection title="Layers">
+            <LayerList visibility={visibility} status={layerStatus} onToggle={toggle} />
           </SettingsSection>
-        )}
-        <SettingsSection title="Layers">
-          <LayerList visibility={visibility} status={layerStatus} onToggle={toggle} />
-        </SettingsSection>
-        <SettingsSection title="Drone">
-          <ul className="layer-panel__list">
-            <li>
-              <label className="layer-row" title="Height, speed, battery and other readouts (bottom right). Warnings show either way.">
-                <input type="checkbox" checked={hudVisible} onChange={(e) => setHudVisible(e.target.checked)} />
-                <span className="layer-row__swatch" style={{ background: '#9aa4b2' }} aria-hidden />
-                <span className="layer-row__label">Flight readouts</span>
-              </label>
-            </li>
-            <li>
-              <label className="layer-row" title="The yellow line showing where the drone has flown">
-                <input type="checkbox" checked={drone.trailVisible} onChange={(e) => drone.setTrailVisible(e.target.checked)} />
-                <span className="layer-row__swatch" style={{ background: '#ffd166' }} aria-hidden />
-                <span className="layer-row__label">Flight trail</span>
-              </label>
-            </li>
-          </ul>
-        </SettingsSection>
-        <SettingsSection title="Geofence">
-          <GeofenceInfo
-            status={drone.panel.px4.status}
-            geofence={drone.panel.px4.geofence}
-            returnPlan={drone.returnPlan}
-            config={drone.simConfig}
-          />
-        </SettingsSection>
-        <SettingsSection title="Simulation">
-          <SimSettings
-            key={JSON.stringify(drone.simConfig)}
-            config={drone.simConfig}
-            onSave={drone.updateSimConfig}
-            canSave={
-              fleet.auth.user?.role === 'pilot' &&
-              (drone.panel.px4.status === 'connected' || drone.panel.px4.status === 'px4-offline')
-            }
-            lockedReason={fleet.auth.user?.role === 'viewer' ? 'Viewers can see these but not change them.' : undefined}
-          />
-        </SettingsSection>
-        <p className="layer-panel__footer">
-          City data:{' '}
-          <a href="https://open.toronto.ca/" target="_blank" rel="noopener noreferrer">
-            City of Toronto Open Data
-          </a>{' '}
-          (OGL – Toronto). Places:{' '}
-          <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">
-            © OpenStreetMap contributors
-          </a>{' '}
-          (ODbL)
-        </p>
-      </SettingsMenu>
+          <SettingsSection title="Drone">
+            <ul className="layer-panel__list">
+              <li>
+                <label className="layer-row" title="Height, speed, battery and other readouts (bottom right). Warnings show either way.">
+                  <input type="checkbox" checked={hudVisible} onChange={(e) => setHudVisible(e.target.checked)} />
+                  <span className="layer-row__swatch" style={{ background: '#9aa4b2' }} aria-hidden />
+                  <span className="layer-row__label">Flight readouts</span>
+                </label>
+              </li>
+              <li>
+                <label className="layer-row" title="The line showing where the drone has flown, in its colour">
+                  <input type="checkbox" checked={drone.trailVisible} onChange={(e) => drone.setTrailVisible(e.target.checked)} />
+                  <span className="layer-row__swatch" style={{ background: droneColour(selectedId) }} aria-hidden />
+                  <span className="layer-row__label">Flight trail</span>
+                </label>
+              </li>
+            </ul>
+          </SettingsSection>
+          <SettingsSection title="Geofence">
+            <GeofenceInfo
+              status={drone.panel.px4.status}
+              geofence={drone.panel.px4.geofence}
+              returnPlan={drone.returnPlan}
+              config={drone.simConfig}
+            />
+          </SettingsSection>
+          <SettingsSection title="Simulation">
+            <SimSettings
+              key={JSON.stringify(drone.simConfig)}
+              config={drone.simConfig}
+              onSave={drone.updateSimConfig}
+              canSave={
+                fleet.auth.user?.role === 'pilot' &&
+                (drone.panel.px4.status === 'connected' || drone.panel.px4.status === 'px4-offline')
+              }
+              lockedReason={fleet.auth.user?.role === 'viewer' ? 'Viewers can see these but not change them.' : undefined}
+            />
+          </SettingsSection>
+          <p className="layer-panel__footer">
+            City data:{' '}
+            <a href="https://open.toronto.ca/" target="_blank" rel="noopener noreferrer">
+              City of Toronto Open Data
+            </a>{' '}
+            (OGL – Toronto). Places:{' '}
+            <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">
+              © OpenStreetMap contributors
+            </a>{' '}
+            (ODbL)
+          </p>
+        </SettingsMenu>
+      </TopMenus>
       <DroneHud info={drone.hud} collision={drone.collision} battery={drone.battery} showReadouts={hudVisible} onRoof={drone.onRoof !== null} />
       {tilesStatus?.state === 'loading' && <div className="banner banner-info">Loading 3D Toronto…</div>}
       {tilesStatus?.state === 'error' && (

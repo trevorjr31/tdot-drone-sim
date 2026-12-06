@@ -27,8 +27,10 @@ export function useFleet() {
     return () => connection.disconnect()
   }, [connection])
 
-  const drones = useMemo(() => known.filter((d) => d.id >= 1 && d.id <= MAX_DRONES), [known])
-  // Viewing a drone the bridge doesn't have: view its first one.
+  const all = useMemo(() => known.filter((d) => d.id >= 1 && d.id <= MAX_DRONES), [known])
+  // The drones that are on: the rest are hidden (turned on again with "Add a drone").
+  const drones = useMemo(() => all.filter((d) => d.enabled), [all])
+  // Viewing a drone the bridge doesn't have (or that's off): view its first one.
   const selectedId = drones.length && !drones.some((d) => d.id === selected) ? drones[0].id : selected
 
   const select = useCallback((id: number) => {
@@ -44,8 +46,12 @@ export function useFleet() {
     connection,
     /** One link per drone slot, drone 1 first. */
     links,
-    /** The drones the bridge has (empty until its first status). */
+    /** The drones that are on (empty until the bridge's first status). */
     drones,
+    /** Every drone the bridge has, on or off. */
+    all,
+    /** Turn a drone on (a simulated one) or off. */
+    setEnabled: (id: number, on: boolean, kind: 'simulation' | 'px4' = 'simulation') => connection.setDroneEnabled(id, on, kind),
     selectedId,
     select,
     /** Logging in to the bridge (the login screen and Settings → Account). */

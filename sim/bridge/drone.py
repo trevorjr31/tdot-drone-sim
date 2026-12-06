@@ -205,6 +205,8 @@ class Drone:
         self.route_user = ""
         # The schedule that started it ({"id", "name"}), or None.
         self.route_schedule: dict | None = None
+        # The multi-drone mission the route is part of ({"id", "name", "size", "part"}), if any.
+        self.route_group: dict | None = None
         # On a roof (simulated, see "Roof landings" in bridge.py): {"name", "heightM"} while it
         # hovers above the roof a route "landed" on, until anything moves it; else None.
         self.roof: dict | None = None
@@ -614,16 +616,20 @@ class Drone:
             self.close_run("stopped", STOP_REASONS.get(why, why))
             self.hub.broadcast_status()
 
-    def check_traffic(self, points: list[dict], wait_s: float) -> None:
-        """Raises TrafficConflict if the route, started after wait_s, meets another drone (traffic.py)."""
+    def route_timeline(self, points: list[dict]) -> list:
+        """Where the drone would be, second by second, flying these mission points from here (traffic.py)."""
         s = self.s
         home_alt = (s["home"] or {"altAmslM": s["altAmslM"] - s["relAltM"]})["altAmslM"]
-        tl = traffic.route_timeline(self.hub.frame, self.local()[0], points, home_alt, self.hub.config)
+        return traffic.route_timeline(self.hub.frame, self.local()[0], points, home_alt, self.hub.config)
+
+    def check_traffic(self, points: list[dict], wait_s: float) -> None:
+        """Raises TrafficConflict if the route, started after wait_s, meets another drone (traffic.py)."""
+        tl = self.route_timeline(points)
         others = {d.id: d.timeline() for d in self.hub.drones.values() if d is not self and d.tracked}
         conflict = traffic.route_conflict(tl, others, wait_s)
         if conflict:
             other_id, at_s = conflict
-            raise TrafficConflict(self.hub.drones[other_id].name, other_id, at_s, traffic.earliest_start(tl, others))
+            raise TrafficConflict(self.hub.drones[other_id].name, other_id, at_s, traffic.earliest_start(tl, others, wait_s))
 
     async def fly_route(self, msg: dict, user: str, schedule: dict | None = None) -> None:
         """
@@ -635,6 +641,9 @@ class Drone:
         s = self.s
         points = route.parse_points(msg.get("points"), {"lat": s["lat"], "lon": s["lon"], "inAir": s["inAir"]}, self.hub.config["ceilingM"])
         plan = plans.clean_plan(msg["plan"]) if msg.get("plan") is not None else plans.plan_from_points(points)
+        if plan["kind"] == "multi":
+            raise ValueError("A multi-drone mission is flown one part per drone")
+        group = plans.clean_group(msg.get("group"))
         wait = msg.get("waitS") or 0
         if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not 0 <= wait <= traffic.MAX_START_WAIT_S:
             raise ValueError(f"waitS must be 0 to {traffic.MAX_START_WAIT_S:.0f} s")
@@ -642,7 +651,7 @@ class Drone:
             self.check_traffic(points, float(wait))
         route_id = str(msg.get("routeId") or "")
         roof = route.parse_roof(msg.get("roof"), points)
-        self.route_plan, self.route_user, self.route_schedule = plan, user, schedule
+        self.route_plan, self.route_user, self.route_schedule, self.route_group = plan, user, schedule, group
         if wait > 0:
             self.route = {"id": route_id, "current": 0, "total": len(points), "state": "waiting", "roof": roof}
             self.route_points = points
@@ -669,7 +678,7 @@ class Drone:
             if self.route_schedule:  # a scheduled run that never started: skipped, in the history
                 try:
                     self.hub.store.skipped_run(self.id, self.name, self.route_user, self.route_plan or {}, self.s["battery"],
-                                               self.route_schedule, f"it couldn't start after waiting: {e}")
+                                               self.route_schedule, f"it couldn't start after waiting: {e}", self.route_group)
                 except Exception as err:  # noqa: BLE001
                     self.log.warning("Couldn't record the skipped run: %s", err)
 
@@ -704,7 +713,7 @@ class Drone:
         """A route started: its history row (still open: how it went comes later)."""
         self.close_run("stopped", "another mission replaced it")
         try:
-            run_id = self.hub.store.start_run(self.id, self.name, user, plan, self.s["battery"], self.route_schedule)
+            run_id = self.hub.store.start_run(self.id, self.name, user, plan, self.s["battery"], self.route_schedule, self.route_group)
         except Exception as e:  # noqa: BLE001 - flying matters more than the record
             self.log.warning("Couldn't record the route in the history: %s", e)
             return
