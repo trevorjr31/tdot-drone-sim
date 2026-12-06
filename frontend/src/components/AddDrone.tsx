@@ -75,7 +75,7 @@ export function AddDrone({ off, onAdd, variant }: Props) {
             <span className="add-drone__swatch" style={{ background: droneColour(next.id) }} aria-hidden />
             <span>
               <strong>Simulation</strong>
-              <span>A simulated PX4 drone, at its own home by City Hall</span>
+              <span>A simulated PX4 drone: pick where it starts on the map</span>
             </span>
           </button>
           <button type="button" role="menuitem" className="add-drone__option" disabled title="Not available yet">

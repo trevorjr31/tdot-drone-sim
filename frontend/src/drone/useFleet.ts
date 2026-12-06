@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { BridgeConnection, type BridgeStatus, type BridgeUser, type DroneInfo } from './px4Bridge'
+import { BridgeConnection, type BridgeStatus, type BridgeUser, type DroneHome, type DroneInfo } from './px4Bridge'
 
 /** The app has a drone slot (useDrone) for each of drones 1 to MAX_DRONES. */
 export const MAX_DRONES = 3
@@ -51,7 +51,7 @@ export function useFleet() {
     /** Every drone the bridge has, on or off. */
     all,
     /** Turn a drone on (a simulated one) or off. */
-    setEnabled: (id: number, on: boolean, kind: 'simulation' | 'px4' = 'simulation') => connection.setDroneEnabled(id, on, kind),
+    setEnabled: (id: number, on: boolean, home?: DroneHome) => connection.setDroneEnabled(id, on, 'simulation', home),
     selectedId,
     select,
     /** Logging in to the bridge (the login screen and Settings → Account). */

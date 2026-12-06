@@ -1321,6 +1321,7 @@ body,
   display: flex;
   align-items: center;
   gap: 8px;
+  padding: 2px 12px 6px;
   color: var(--panel-text);
   font-size: 12px;
 }
@@ -1413,6 +1414,37 @@ body,
   padding: 10px 12px 12px;
 }
 
+/* A new mission for several drones, on the drone card: steps, the drone's planner, buttons. */
+.drone-panel--mission .drone-panel__body {
+  padding-top: 10px;
+}
+
+.mission-steps,
+.mission-steps__buttons {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.drone-panel__part,
+.mission-steps__buttons {
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  padding-top: 10px;
+}
+
+.drone-panel__part {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* Adding a drone: picking its home on the map. */
+.home-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 12px;
+}
+
 .fleet-plan__summary {
   font-size: 12px;
   opacity: 0.85;
@@ -1446,6 +1478,34 @@ body,
 
 .fleet-plan__drone:hover {
   background: rgba(255, 255, 255, 0.08);
+}
+
+.fleet-plan__drone:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.fleet-plan__drone:disabled:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+/* A new mission, a drone at a time: the drone being planned now. */
+.fleet-plan__steps .is-current .fleet-plan__drone {
+  border-color: rgba(120, 180, 255, 0.7);
+  background: rgba(120, 180, 255, 0.12);
+}
+
+.fleet-plan__progress {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 500;
+  text-transform: none;
+  letter-spacing: 0;
+  opacity: 0.75;
+}
+
+.mission-actions {
+  margin-top: 6px;
 }
 
 .fleet-plan__name {

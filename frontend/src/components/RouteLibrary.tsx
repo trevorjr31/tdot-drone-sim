@@ -16,9 +16,7 @@ import {
   type RoutePlan,
   type SavedRoute,
   type Schedule,
-  type ScheduleSpec,
 } from '../drone/routeLibrary'
-import { ScheduleForm } from './ScheduleForm'
 
 type Props = {
   saved: SavedRoute[]
@@ -38,15 +36,12 @@ type Props = {
   enabledDrones: { id: number; name: string }[]
   /** Load a multi-drone mission's parts into these drones' planners (part i → droneIds[i]); returns why not, or null. */
   onLoadMission: (plan: MultiPlan, name: string, droneIds: number[]) => string | null
-  /** The mission being planned for the viewed drone, to save or schedule (null: none). */
-  planned: RoutePlan | null
-  /** Why the planned mission can't be scheduled now (null: it can). */
-  scheduleBlocked: string | null
+  /** Start a new mission for this many drones, planned a drone at a time; returns why not, or null. */
+  onNewMission: (count: number) => string | null
   /** Logged in as a pilot (viewers only look). */
   canEdit: boolean
   onSave: (name: string, plan: AnyPlan, replace: boolean) => Promise<unknown>
   onDelete: (id: number) => Promise<unknown>
-  onSchedule: (name: string, spec: ScheduleSpec) => Promise<unknown>
   onPauseSchedule: (id: number, paused: boolean) => Promise<unknown>
   /** Fly it now, with the same checks as at its time. */
   onRunSchedule: (id: number) => Promise<{ result: 'started' | 'skipped'; note: string | null }>
@@ -56,8 +51,6 @@ type Props = {
 
 type Tab = 'saved' | 'scheduled' | 'history'
 type Draft = { plan: AnyPlan; name: string; error: string | null; taken: boolean; busy: boolean }
-/** A multi-drone mission being put together: a plan per part, taken from the planner. */
-type Builder = { parts: (RoutePlan | null)[] }
 
 const WHEN = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
 const TIME = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' })
@@ -65,21 +58,20 @@ const TIME = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-di
 /**
  * The Missions menu: saved missions (templates), scheduled missions and the history. Load a
  * saved or past mission into the viewed drone's planner (it's planned afresh from that
- * drone, then started as usual), save the mission being planned, or schedule it to fly at
- * set times. A multi-drone mission is put together a part at a time from the planner (any
- * drone's, so it can be made before its drones are on), and flown or scheduled by choosing a
- * drone for each part. The history shows a page at a time, by day.
+ * drone, then started as usual; a single drone's mission is saved and scheduled from the
+ * drone card). New multi-drone mission: choose how many of the drones that are on, then plan
+ * each one's part in turn. A saved one is flown or scheduled by choosing a drone for each
+ * part. The history shows a page at a time, by day.
  */
 export function RouteLibrary(p: Props) {
   const [tab, setTab] = useState<Tab>('saved')
   const [draft, setDraft] = useState<Draft | null>(null)
-  const [scheduling, setScheduling] = useState(false)
-  const [builder, setBuilder] = useState<Builder | null>(null)
+  // New multi-drone mission: how many drones (null: not choosing).
+  const [newCount, setNewCount] = useState<number | null>(null)
+  const [newError, setNewError] = useState<string | null>(null)
   // A saved multi-drone mission being given drones: its id and the drone for each part.
   const [assigning, setAssigning] = useState<{ id: number; droneIds: number[]; error?: string } | null>(null)
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
-  // The saved mission last loaded, to name a schedule after.
-  const [loadedName, setLoadedName] = useState<string | null>(null)
   // "Fly it now": the schedule being started, and how the last one went.
   const [running, setRunning] = useState<number | null>(null)
   const [ranNow, setRanNow] = useState<{ id: number; text: string; ok: boolean } | null>(null)
@@ -105,7 +97,6 @@ export function RouteLibrary(p: Props) {
     try {
       await p.onSave(draft.name, draft.plan, replace)
       setDraft(null)
-      setBuilder(null)
       setTab('saved')
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
@@ -113,14 +104,11 @@ export function RouteLibrary(p: Props) {
     }
   }
 
-  const loadButton = (plan: RoutePlan, from: string, label: string, source: PlanSource, name: string | null = null) => (
+  const loadButton = (plan: RoutePlan, from: string, label: string, source: PlanSource) => (
     <button
       type="button"
       className="btn btn--small"
-      onClick={() => {
-        p.onLoad(plan, from, source)
-        setLoadedName(name)
-      }}
+      onClick={() => p.onLoad(plan, from, source)}
       disabled={p.loadBlocked !== null}
       title={p.loadBlocked ?? undefined}
     >
@@ -218,90 +206,62 @@ export function RouteLibrary(p: Props) {
 
   return (
     <div className="route-library route-library__body">
-      {p.canEdit && !draft && !scheduling && !builder && (
-        <div className="route-library__row">
-          {p.planned && (
-            <>
-              <button type="button" className="btn btn--small" onClick={() => startSave(p.planned!)}>
-                Save the mission planned for {p.droneName}
-              </button>
-              <button
-                type="button"
-                className="btn btn--small"
-                onClick={() => setScheduling(true)}
-                disabled={p.scheduleBlocked !== null}
-                title={p.scheduleBlocked ?? undefined}
-              >
-                Schedule it…
-              </button>
-            </>
-          )}
-          <button type="button" className="btn btn--small" onClick={() => setBuilder({ parts: [null, null] })}>
-            New multi-drone mission…
-          </button>
-        </div>
-      )}
-      {builder && !draft && (
+      {p.canEdit && !draft && (
         <div className="route-library__save" aria-label="New multi-drone mission">
-          <div className="route-library__row route-library__row--between">
-            <span className="drone-panel__label">New multi-drone mission</span>
-            <span className="route-library__count" role="group" aria-label="How many drones">
-              {[2, 3].map((n) => (
-                <button
-                  key={n}
-                  type="button"
-                  className={builder.parts.length === n ? 'is-selected' : ''}
-                  aria-pressed={builder.parts.length === n}
-                  onClick={() => setBuilder({ parts: Array.from({ length: n }, (_, i) => builder.parts[i] ?? null) })}
-                >
-                  {n} drones
-                </button>
-              ))}
-            </span>
-          </div>
-          <ol className="route-library__parts">
-            {builder.parts.map((part, i) => (
-              <li key={i} className="route-library__item">
-                <div className="route-library__title">
-                  <span className="route-library__part">{PART_LETTERS[i]}</span>
-                  {part ? describePlan(part) : 'Not planned yet'}
-                </div>
-                <div className="route-library__row">
-                  <button
-                    type="button"
-                    className="btn btn--small"
-                    disabled={!p.planned}
-                    title={p.planned ? undefined : `Plan a mission for ${p.droneName} first (choose its stops in the drone card)`}
-                    onClick={() => setBuilder({ parts: builder.parts.map((x, k) => (k === i ? p.planned : x)) })}
-                  >
-                    {part ? 'Replace with' : 'Use'} the mission planned for {p.droneName}
-                  </button>
-                  {part && (
-                    <button type="button" className="btn btn--small" onClick={() => setBuilder({ parts: builder.parts.map((x, k) => (k === i ? null : x)) })}>
-                      Clear
-                    </button>
-                  )}
-                </div>
-              </li>
-            ))}
-          </ol>
-          <div className="route-library__hint">
-            Plan each part in the drone card (any drone will do), then add it here. Which drone flies each part is chosen when you fly
-            or schedule it, so it can need more drones than are on now.
-          </div>
-          <div className="route-library__row">
+          {newCount === null ? (
             <button
               type="button"
-              className="btn btn--small btn--primary"
-              disabled={builder.parts.some((x) => !x)}
-              onClick={() => startSave({ kind: 'multi', parts: builder.parts.map((plan) => ({ plan: plan!, offsetS: 0 })), text: null })}
+              className="btn btn--small"
+              disabled={p.enabledDrones.length < 2}
+              title={p.enabledDrones.length < 2 ? 'Only one drone is on: add a drone first (the + by the drones)' : undefined}
+              onClick={() => {
+                setNewError(null)
+                setNewCount(2)
+              }}
             >
-              Save…
+              New multi-drone mission…
             </button>
-            <button type="button" className="btn btn--small" onClick={() => setBuilder(null)}>
-              Cancel
-            </button>
-          </div>
+          ) : (
+            <>
+              <div className="route-library__row route-library__row--between">
+                <span className="drone-panel__label">New multi-drone mission</span>
+                <span className="route-library__count" role="group" aria-label="How many drones">
+                  {Array.from({ length: Math.max(0, p.enabledDrones.length - 1) }, (_, i) => i + 2).map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      className={newCount === n ? 'is-selected' : ''}
+                      aria-pressed={newCount === n}
+                      onClick={() => setNewCount(n)}
+                    >
+                      {n} drones
+                    </button>
+                  ))}
+                </span>
+              </div>
+              <div className="route-library__hint">
+                Plan it a drone at a time in the drone card, each part from where that drone is now. Then run it now, schedule it or
+                save it.
+              </div>
+              {newError && <div className="drone-panel__error">{newError}</div>}
+              <div className="route-library__row">
+                <button
+                  type="button"
+                  className="btn btn--small btn--primary"
+                  onClick={() => {
+                    const error = p.onNewMission(newCount)
+                    if (error) setNewError(error)
+                    else setNewCount(null)
+                  }}
+                >
+                  Start planning
+                </button>
+                <button type="button" className="btn btn--small" onClick={() => setNewCount(null)}>
+                  Cancel
+                </button>
+              </div>
+            </>
+          )}
         </div>
       )}
       {draft && (
@@ -341,21 +301,6 @@ export function RouteLibrary(p: Props) {
           </div>
         </form>
       )}
-      {scheduling && p.planned && (
-        <ScheduleForm
-          defaultName={loadedName ?? defaultName(p.planned)}
-          timeZone={p.timeZone}
-          summary={`${describePlan(p.planned)} · ${p.droneName}`}
-          note={`It takes off from where ${p.droneName} is now. Before each flight the bridge checks it’s still there, on the ground and free, with the battery for the mission and the way home; if not, that flight is skipped (it shows in the history).`}
-          onSchedule={async (name, spec) => {
-            await p.onSchedule(name, spec)
-            setScheduling(false)
-            setTab('scheduled')
-          }}
-          onCancel={() => setScheduling(false)}
-        />
-      )}
-
       <div className="route-library__tabs" role="tablist">
         <button type="button" role="tab" aria-selected={tab === 'saved'} className={tab === 'saved' ? 'is-selected' : ''} onClick={() => setTab('saved')}>
           Saved ({p.saved.length})
@@ -406,7 +351,7 @@ export function RouteLibrary(p: Props) {
                         {stopCount(plan)} · saved by {t.createdBy}
                       </div>
                       <div className="route-library__row">
-                        {loadButton(plan, `“${t.name}”`, `Load into ${p.droneName}`, { kind: 'saved', name: t.name }, t.name)}
+                        {loadButton(plan, `“${t.name}”`, `Load into ${p.droneName}`, { kind: 'saved', name: t.name })}
                         {p.canEdit && deleteButtons(`t${t.id}`, () => void p.onDelete(t.id))}
                       </div>
                     </>
@@ -417,8 +362,8 @@ export function RouteLibrary(p: Props) {
           </ul>
         ) : (
           <div className="route-library__hint">
-            No saved missions yet. Plan a mission, then save it here to fly it again on any drone, or put several together into a
-            multi-drone mission.
+            No saved missions yet. Plan a mission in the drone card and save it there to fly it again on any drone, or make a
+            multi-drone mission here.
           </div>
         ))}
 
@@ -481,8 +426,8 @@ export function RouteLibrary(p: Props) {
           </ul>
         ) : (
           <div className="route-library__hint">
-            Nothing scheduled. Plan a mission (or load a saved one) for a drone on the ground, then schedule it here to fly at set
-            times. Multi-drone missions are scheduled from their mission card.
+            Nothing scheduled. Plan a mission for a drone on the ground and schedule it from the drone card, or schedule a
+            multi-drone mission from its mission card.
           </div>
         ))}
 
@@ -545,7 +490,7 @@ export function RouteLibrary(p: Props) {
         </div>
         {r.kind === 'route' && (
           <div className="route-library__row">
-            {loadButton(r.plan, `the ${WHEN.format(r.startedAt)} flight`, 'Fly again', { kind: 'history', name: r.scheduleName }, r.scheduleName)}
+            {loadButton(r.plan, `the ${WHEN.format(r.startedAt)} flight`, 'Fly again', { kind: 'history', name: r.scheduleName })}
             {p.canEdit && (
               <button type="button" className="btn btn--small" onClick={() => startSave(r.plan)}>
                 Save…

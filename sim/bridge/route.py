@@ -100,6 +100,38 @@ def parse_points(points, drone: dict, ceiling_m: float) -> list[dict]:
     return out
 
 
+# A simulated drone's home (where "Add a drone" puts it): the ground there, metres above sea
+# level. Toronto's ground is roughly 75-210 m.
+HOME_MIN_ALT_M = 40.0
+HOME_MAX_ALT_M = 300.0
+
+
+def inside(ring: list[tuple[float, float]], lat: float, lon: float) -> bool:
+    """Whether (lat, lon) is inside the polygon ring of (lat, lon) points (ray casting)."""
+    hit = False
+    for (lat1, lon1), (lat2, lon2) in zip(ring, ring[1:] + ring[:1]):
+        if (lat1 > lat) != (lat2 > lat) and lon < lon1 + (lat - lat1) * (lon2 - lon1) / (lat2 - lat1):
+            hit = not hit
+    return hit
+
+
+def parse_home(raw, fence: list[tuple[float, float]] | None) -> tuple[float, float, float]:
+    """A home from the app ({"lat", "lon", "altM"}): checked, as (lat, lon, alt AMSL). Inside the fence, if known."""
+    if not isinstance(raw, dict):
+        raise ValueError("Pick where the drone starts")
+    try:
+        lat, lon, alt = _number(raw, "lat"), _number(raw, "lon"), _number(raw, "altM")
+    except ValueError:
+        raise ValueError("Pick where the drone starts") from None
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        raise ValueError("That home isn't a place on Earth")
+    if not HOME_MIN_ALT_M <= alt <= HOME_MAX_ALT_M:
+        raise ValueError(f"The ground there ({alt:.0f} m above sea level) doesn't look right: pick again")
+    if fence and not inside(fence, lat, lon):
+        raise ValueError("That's outside the City of Toronto (the geofence): pick a spot inside it")
+    return round(lat, 7), round(lon, 7), round(alt, 1)
+
+
 def mission_items(points: list[dict]) -> list[MissionItem]:
     """PX4 mission items for checked points, one each (so PX4's progress counts points)."""
     nan = math.nan

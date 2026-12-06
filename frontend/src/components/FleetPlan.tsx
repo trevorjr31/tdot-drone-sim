@@ -52,7 +52,6 @@ export function FleetPlan(p: Props) {
   const takenByOthers = items.filter((d) => d.controller && !d.mine)
   const flying = items.filter((d) => d.inAir)
   const title = plan.name ? `“${plan.name}”` : multi ? `Mission for ${items.length} drones` : 'Mission'
-
   const save = async () => {
     setSaveError(null)
     try {
@@ -151,7 +150,7 @@ export function FleetPlan(p: Props) {
               {p.canEdit && (
                 <>
                   <button type="button" className="btn btn--primary btn--block" onClick={p.onStartAll} disabled={!ready || plan.starting}>
-                    {plan.starting ? 'Starting…' : multi ? `Start all ${items.length}` : 'Start'}
+                    {plan.starting ? 'Starting…' : multi ? `Run now (${items.length === 2 ? 'both' : `all ${items.length}`})` : 'Run now'}
                   </button>
                   <div className="drone-panel__hint">
                     {multi
@@ -197,6 +196,98 @@ export function FleetPlan(p: Props) {
         )}
       </div>
     </section>
+  )
+}
+
+type StepProps = {
+  plan: FleetPlanState
+  items: FleetPlanItem[]
+  onSelect: (id: number) => void
+}
+
+/**
+ * A new mission made a drone at a time, on the drone card (one card for the whole flow):
+ * the steps at the top, the drone's planner under them, then `MissionStepButtons`.
+ */
+export function MissionSteps({ plan, items, onSelect }: StepProps) {
+  return (
+    <div className="mission-steps">
+      <div className="drone-panel__label">
+        New mission for {items.length} drones
+        <span className="fleet-plan__progress">
+          Step {plan.step + 1} of {items.length}
+        </span>
+      </div>
+      <ol className="fleet-plan__list fleet-plan__steps">
+        {items.map((d, i) => (
+          <li key={d.id} className={i === plan.step ? 'is-current' : ''}>
+            <button
+              type="button"
+              className="fleet-plan__drone"
+              onClick={() => onSelect(d.id)}
+              disabled={i >= plan.step}
+              title={i < plan.step ? `Change ${d.name}'s part` : undefined}
+            >
+              <span className="fleet-plan__name">
+                <span className="route-library__drone" style={{ background: droneColour(d.id) }} aria-hidden />
+                <span className="route-library__part">{PART_LETTERS[i]}</span>
+                {d.name}
+              </span>
+              <span className={`fleet-plan__state${i < plan.step ? ' is-good' : ''}`}>
+                {d.stops ? stateText(d) : i === plan.step ? 'Planning now' : 'Next'}
+              </span>
+            </button>
+          </li>
+        ))}
+      </ol>
+      <div className="drone-panel__hint">
+        Plan {items[plan.step].name}&rsquo;s part below: its stops, height and how it ends. It takes off from where it is now.
+      </div>
+    </div>
+  )
+}
+
+/** Under the planner: on to the next drone (checking this part first), back, or cancel. */
+export function MissionStepButtons({
+  plan,
+  items,
+  onNext,
+  onBack,
+  onCancel,
+}: Omit<StepProps, 'onSelect'> & { onNext: () => Promise<unknown>; onBack: () => void; onCancel: () => void }) {
+  const [checking, setChecking] = useState(false)
+  const current = items[plan.step]
+  const last = plan.step === items.length - 1
+  return (
+    <div className="mission-steps__buttons">
+      {plan.error && <div className="drone-panel__error">{plan.error}</div>}
+      <button
+        type="button"
+        className="btn btn--primary btn--block"
+        disabled={!current.stops || checking}
+        title={current.stops ? undefined : `Add a stop for ${current.name} first`}
+        onClick={async () => {
+          setChecking(true)
+          try {
+            await onNext()
+          } finally {
+            setChecking(false)
+          }
+        }}
+      >
+        {checking ? 'Checking…' : last ? 'Done: review the mission' : `Next: ${items[plan.step + 1].name}`}
+      </button>
+      <div className="route-library__row">
+        {plan.step > 0 && (
+          <button type="button" className="btn btn--small" onClick={onBack}>
+            ← Back to {items[plan.step - 1].name}
+          </button>
+        )}
+        <button type="button" className="btn btn--small" onClick={onCancel}>
+          Cancel the mission
+        </button>
+      </div>
+    </div>
   )
 }
 

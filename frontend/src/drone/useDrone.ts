@@ -1219,6 +1219,15 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
       build: () => buildPart(composedAltM?.altM ?? planAltRef.current),
       /** Load a plan into the planner (a mission part). */
       loadPlan,
+      /** An empty planner, to plan a mission part from scratch (false while it flies a route). */
+      planNew: () => {
+        if (autopilot) return false
+        backToChoose()
+        homeOnlyRef.current = false
+        setLoaded(null)
+        setMission('route')
+        return true
+      },
       /** The route planned now, if any. */
       planned: plannedRoute,
       /** Drop the plan (back to the pre-flight choice, or the controls in the air). */
@@ -1231,6 +1240,11 @@ export function useDrone({ link, active, droneView, pickLocation, searchPlace, o
     setTrailVisible,
     /** For the route planner's search box. */
     routeToPlace,
+    /** The nearest building within the landing clearance of a point (null: none, or no buildings yet). */
+    buildingNear: async (at: LatLon) => {
+      const near = routeSafety ? await routeSafety.landingObstacle(at).catch(() => null) : null
+      return near && { ...describe(near.building)!, distanceM: near.distanceM }
+    },
     /** The simulated drone's settings (Settings → Simulation), and changing them. */
     simConfig,
     updateSimConfig,

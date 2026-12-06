@@ -93,5 +93,32 @@ class MissionItemsTest(unittest.TestCase):
         self.assertTrue(math.isnan(items[0].speed_m_s))
 
 
+
+class HomeTest(unittest.TestCase):
+    # A square round City Hall, as (lat, lon).
+    FENCE = [(43.60, -79.45), (43.60, -79.30), (43.70, -79.30), (43.70, -79.45)]
+
+    def test_a_home_inside_the_fence(self):
+        self.assertEqual(route.parse_home({"lat": 43.65255, "lon": -79.3833, "altM": 92.04}, self.FENCE), (43.65255, -79.3833, 92.0))
+
+    def test_outside_the_fence_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "outside the City"):
+            route.parse_home({"lat": 43.75, "lon": -79.38, "altM": 150}, self.FENCE)
+
+    def test_no_fence_known(self):
+        self.assertEqual(route.parse_home({"lat": 43.75, "lon": -79.38, "altM": 150}, None)[0], 43.75)
+
+    def test_bad_homes(self):
+        for raw in (None, {}, {"lat": "43", "lon": -79.38, "altM": 90}, {"lat": 43.65, "lon": -79.38, "altM": float("nan")}):
+            with self.assertRaisesRegex(ValueError, "Pick where"):
+                route.parse_home(raw, self.FENCE)
+        with self.assertRaisesRegex(ValueError, "doesn't look right"):
+            route.parse_home({"lat": 43.65, "lon": -79.38, "altM": 5}, self.FENCE)
+
+    def test_inside(self):
+        self.assertTrue(route.inside(self.FENCE, 43.65, -79.38))
+        self.assertFalse(route.inside(self.FENCE, 43.65, -79.50))
+
+
 if __name__ == "__main__":
     unittest.main()

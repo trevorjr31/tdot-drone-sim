@@ -20,6 +20,13 @@ import {
 type Props = {
   /** Search box shown in Plan a route, under Pick on map (picking a result adds it as a stop). */
   routeSearch: ReactNode
+  /** Under Take off while planning on the ground: save or schedule the mission. */
+  routeActions?: ReactNode
+  /**
+   * Planning its part of a new mission for several drones: the card becomes the mission's
+   * card (its steps above, its buttons below), with no Take off, and no control needed yet.
+   */
+  mission?: { header: ReactNode; footer: ReactNode } | null
   /** Hit a building: flying is over until Reset. */
   crashed: boolean
   onReset: () => void
@@ -139,7 +146,8 @@ export function DronePanel(props: Props) {
 
   let body
   if (p.viewer) body = <ViewerNote flying={flying} />
-  else if (!p.mine) body = <TakeControl {...p} flying={flying} />
+  // A part of a mission for several drones is planned without control (Run now takes it).
+  else if (!p.mine && !(props.mission && !flying && p.mission === 'route')) body = <TakeControl {...p} flying={flying} />
   else if (props.crashed) body = <CrashBox resetting={p.busy === 'reset'} error={p.error} onReset={props.onReset} />
   // Free fly / autopilot chosen: stay on that screen from the moment take-off is sent,
   // not only once telemetry reports the drone armed (that lags PX4's answer by a second or two).
@@ -150,6 +158,8 @@ export function DronePanel(props: Props) {
         {...p}
         ready={ready}
         search={props.routeSearch}
+        actions={props.inAir ? null : props.routeActions}
+        inMission={!!props.mission}
         airborne={props.inAir}
         initialAltM={props.inAir && props.relAltM !== null ? props.relAltM : 30}
         currentAltM={props.inAir ? props.relAltM : null}
@@ -157,6 +167,29 @@ export function DronePanel(props: Props) {
     )
   else if (flying || p.mission === 'free') body = <FlightControls {...p} />
   else body = <ChooseMission {...p} ready={ready} />
+
+  if (props.mission)
+    return (
+      <section className="layer-panel drone-panel drone-panel--mission" aria-label="New mission for several drones">
+        <div className="drone-panel__body">
+          {props.mission.header}
+          <div className="drone-panel__part">
+            <span className={`drone-panel__status is-${p.status}`}>
+              <span className="drone-panel__dot" aria-hidden />
+              {p.name} · {STATUS_TEXT[p.status]}
+            </span>
+          </div>
+          <Status {...p} ready={ready} />
+          {body}
+          {p.error && !props.crashed && (
+            <div className="drone-panel__error" role="alert">
+              {p.error}
+            </div>
+          )}
+          {props.mission.footer}
+        </div>
+      </section>
+    )
 
   return (
     <section className={`layer-panel drone-panel${open ? '' : ' is-collapsed'}`} aria-label="Drone">
@@ -288,7 +321,15 @@ function ChooseMission(p: Props['px4'] & { ready: boolean }) {
  * the manual controls, where the button is Fly there and Back returns to the controls.
  */
 function RoutePlanner(
-  p: Props['px4'] & { ready: boolean; search: ReactNode; airborne: boolean; initialAltM: number; currentAltM: number | null },
+  p: Props['px4'] & {
+    ready: boolean
+    search: ReactNode
+    actions: ReactNode
+    inMission: boolean
+    airborne: boolean
+    initialAltM: number
+    currentAltM: number | null
+  },
 ) {
   const [altM, setAltM] = useState(() => Math.max(5, Math.min(120, Math.round(p.initialAltM))))
   const { onPlanAltM } = p
@@ -303,9 +344,11 @@ function RoutePlanner(
     <>
       <div className="drone-panel__label">
         Plan a mission
-        <button type="button" className="drone-panel__back" onClick={p.onBack}>
-          ← Back
-        </button>
+        {!p.inMission && (
+          <button type="button" className="drone-panel__back" onClick={p.onBack}>
+            ← Back
+          </button>
+        )}
       </div>
 
       {p.ai && <ComposeBox status={p.compose} onCompose={p.onComposeRoute} onClear={p.onComposeClear} />}
@@ -401,19 +444,24 @@ function RoutePlanner(
           {!tooHigh(p.routeCheck, p.ceilingM) && (
             <RouteSummary estimate={p.routeEstimate} battery={p.routeBattery} stops={p.routeStops.length} />
           )}
-          <button
-            type="button"
-            className="btn btn--primary btn--block"
-            disabled={
-              !p.ready ||
-              p.busy !== null ||
-              routeBlocked(p.routeCheck, altM, p.ceilingM, p.routeEnding) ||
-              p.routeBattery?.ok === false
-            }
-            onClick={() => p.onStartRoute(altM)}
-          >
-            {p.airborne ? 'Fly there' : p.busy === 'takeoff' ? 'Taking off…' : 'Take off'}
-          </button>
+          {!p.inMission && (
+            <>
+              <button
+                type="button"
+                className="btn btn--primary btn--block"
+                disabled={
+                  !p.ready ||
+                  p.busy !== null ||
+                  routeBlocked(p.routeCheck, altM, p.ceilingM, p.routeEnding) ||
+                  p.routeBattery?.ok === false
+                }
+                onClick={() => p.onStartRoute(altM)}
+              >
+                {p.airborne ? 'Fly there' : p.busy === 'takeoff' ? 'Taking off…' : 'Take off'}
+              </button>
+              {p.actions}
+            </>
+          )}
         </>
       )}
     </>

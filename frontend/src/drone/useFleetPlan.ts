@@ -19,6 +19,7 @@ export type FleetSlot = {
     start: (opts?: { group?: MissionGroup; minWaitS?: number }) => Promise<StartResult>
     build: () => Promise<BuiltPart | { error: string }>
     loadPlan: (plan: RoutePlan, from: string, source?: PlanSource) => boolean
+    planNew: () => boolean
     planned: RoutePlan | null
     cancel: () => void
   }
@@ -28,8 +29,8 @@ export type FleetSlot = {
 export type FleetResult = StartResult | { ok: null }
 
 export type FleetPlanState = {
-  /** Words for several drones (Claude), or a saved multi-drone mission. */
-  kind: 'words' | 'mission'
+  /** Words for several drones (Claude), a saved multi-drone mission, or one being made a drone at a time. */
+  kind: 'words' | 'mission' | 'build'
   /** The saved mission's name (null for words). */
   name: string | null
   text: string
@@ -45,6 +46,8 @@ export type FleetPlanState = {
   starting: boolean
   /** Start all has run. */
   started: boolean
+  /** Being made a drone at a time ('build'): the part being planned now; droneIds.length once all are. */
+  step: number
 }
 
 let groupSeq = 0
@@ -77,6 +80,7 @@ export function useFleetPlan(connection: BridgeConnection | null) {
       error: null,
       starting: false,
       started: false,
+      step: routes.length,
     })
     for (const r of routes) void slotsRef.current[r.droneId - 1].fleet.applyComposed(r.steps, text, p.summary)
   }, [])
@@ -100,8 +104,69 @@ export function useFleetPlan(connection: BridgeConnection | null) {
       error: null,
       starting: false,
       started: false,
+      step: droneIds.length,
     })
   }, [])
+
+  /**
+   * A new mission made a drone at a time: each drone's planner emptied, then planned in
+   * turn (the first now; `next` moves on once its part is planned and checked). Rejects with why not.
+   */
+  const startBuild = useCallback((droneIds: number[]) => {
+    const slots = droneIds.map((id) => slotsRef.current[id - 1])
+    if (droneIds.length < 2 || slots.some((s) => !s)) throw new Error('Choose at least two drones')
+    if (!slots[0].fleet.planNew()) throw new Error(`${slots[0].fleet.name} is flying a mission: take over or wait for it first`)
+    setPlan({
+      kind: 'build',
+      name: null,
+      text: '',
+      summary: '',
+      droneIds,
+      offsets: droneIds.map(() => 0),
+      results: {},
+      error: null,
+      starting: false,
+      started: false,
+      step: 0,
+    })
+  }, [])
+
+  /** The part being planned is done: check it from where its drone is, then on to the next drone. Resolves the next drone's id (null: all planned, or not yet). */
+  const next = useCallback(async (): Promise<number | null> => {
+    const p = plan
+    if (!p || p.step >= p.droneIds.length) return null
+    const slot = slotsRef.current[p.droneIds[p.step] - 1]
+    const b = slot ? await slot.fleet.build() : { error: 'Unknown drone' }
+    if ('error' in b) {
+      setPlan((prev) => prev && { ...prev, error: `${slot?.fleet.name ?? 'This drone'}: ${b.error}` })
+      return null
+    }
+    const step = p.step + 1
+    const nextId = p.droneIds[step]
+    if (nextId !== undefined) {
+      const nextSlot = slotsRef.current[nextId - 1]
+      if (!nextSlot?.fleet.planned && !nextSlot?.fleet.planNew()) {
+        setPlan((prev) => prev && { ...prev, error: `${nextSlot?.fleet.name ?? 'The next drone'} is flying a mission: take over or wait for it first` })
+        return null
+      }
+    }
+    setPlan((prev) => prev && { ...prev, step, error: null })
+    return nextId ?? null
+  }, [plan])
+
+  /** From the review, back to part i's step to change it (Next walks on from there). */
+  const edit = useCallback((i: number) => {
+    setPlan((prev) => (prev && prev.kind === 'build' && !prev.started && i >= 0 && i < prev.droneIds.length ? { ...prev, step: i, error: null } : prev))
+  }, [])
+
+  /** Back to the drone before (its part as planned). Resolves its id. */
+  const back = useCallback((): number | null => {
+    const p = plan
+    if (!p || p.step <= 0) return null
+    const step = Math.min(p.step, p.droneIds.length) - 1
+    setPlan((prev) => prev && { ...prev, step, error: null })
+    return p.droneIds[step]
+  }, [plan])
 
   /** Every part built from where its drone is: all or none (with the first reason). */
   const buildAll = useCallback(async (ids: number[], offsets: number[]): Promise<MissionPartRoute[] | string> => {
@@ -221,7 +286,7 @@ export function useFleetPlan(connection: BridgeConnection | null) {
 
   const close = useCallback(() => setPlan(null), [])
 
-  return { plan, onFleetPlan, loadMission, startAll, scheduleAll, mission, cancel, close, slotsRef }
+  return { plan, onFleetPlan, loadMission, startBuild, next, back, edit, startAll, scheduleAll, mission, cancel, close, slotsRef }
 }
 
 /** Gives the fleet plan the drones, after each render (they're made after it, with its onFleetPlan). */

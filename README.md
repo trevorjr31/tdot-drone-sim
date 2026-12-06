@@ -82,8 +82,13 @@ own colour (blue, orange, green) for its missions' paths and its dot in the pick
 history.
 
 **Drones on and off**: only Drone 1 is on to start with. A pilot adds another with **Add a
-drone** (the **+** at the end of the picker, or Settings → Drones): **Simulation** turns on the
-next simulated drone; **Real PX4** is shown but not available yet. **Turn off** (Settings →
+drone** (the **+** at the end of the picker, or Settings → Drones): **Simulation** asks where
+the next simulated drone starts. Click the map: open ground at least 10 m from any building and
+10 m from the other drones, inside the city. The card shows the spot (and the ground's height,
+from the 3D tiles); **Add it here** turns the drone on there. If it's somewhere else, the bridge
+writes the new home to `data/px4-home-<instance>.txt` and restarts that drone's PX4 (its
+container mounts `data/` and starts PX4 there). It keeps that home, through resets too, until
+another is picked. **Real PX4** is shown but not available yet. **Turn off** (Settings →
 Drones, for a drone on the ground that nobody else is flying) hides it again: from the
 picker, the 3D view and what Claude is told. Drone 1 is always on. The setting is shared by
 everyone and kept by the bridge. A drone that's off still runs in Docker (PX4 carries on),
@@ -318,7 +323,7 @@ is for the one you're planning; one that names drones ("drone 1 to Osgoode Hall,
 fly 100 m west, drone 3 fly 60 m east", "the other two", "all three") gets a mission each.
 Each drone's part goes into its own planner, checked against the buildings as usual (open
 that drone in the picker to see or change it), and a **Mission for N drones** card lists
-them with distance and time. **Start all** takes control of the drones and starts them as
+them with distance and time. **Run now** takes control of the drones and starts them as
 one multi-drone mission, each high enough for its destination, at the times the bridge
 works out so their paths never meet (see "Multi-drone missions"); the card says when a part
 waits ("Starts in 20 s, so the paths never meet"). If another pilot is flying one of the
@@ -366,8 +371,8 @@ same lists.
   after the last entry of the one before, so missions started meanwhile don't shift it.
 - **Fly again** loads a past mission into the viewed drone's planner, and **Load into …**
   does the same for a saved mission. Check it and press **Take off** as usual.
-- **Save the mission planned for …** (or **Save…** on a past mission) names it. A name that's
-  taken asks to replace it. **Delete…** asks first.
+- **Save…** under **Take off** in the drone card (or **Save…** on a past mission) names the
+  mission. A name that's taken asks to replace it. **Delete…** asks first.
 
 Both keep the mission's plan, not PX4's mission points: the stops with their names, hovers
 and circles, how it ends, the height and the words it was described in. The mission
@@ -383,8 +388,8 @@ and [frontend/src/components/RouteLibrary.tsx](frontend/src/components/RouteLibr
 
 A mission can be flown at set times by the bridge, with nobody watching: once on a date, every
 day, on weekdays, at weekends or on chosen days, at a time in Toronto time (`SCHEDULE_TZ`).
-Plan the mission for a drone on the ground (or load a saved one), then in the **Missions**
-menu press **Schedule it…**, name it and choose when. The **Scheduled** tab lists
+Plan the mission for a drone on the ground (or load a saved one), then press **Schedule…**
+under **Take off** in the drone card, name it and choose when. The **Scheduled** tab lists
 the schedules: when each flies next, how the last run went and the battery it needs, with
 **Fly it now** (the same checks, straight away; the next time stays as it was), **Pause** /
 **Resume** and **Delete…**.
@@ -413,16 +418,19 @@ A multi-drone mission has a part for each of 2 or 3 drones: each part a mission 
 (stops, how it ends, height). Which drone flies which part is chosen when it's flown or
 scheduled, so a 3-drone mission can be made with only one drone on.
 
-- **Make one**: in the **Missions** menu, **New multi-drone mission…**, choose 2 or 3
-  drones, then for each part plan a mission in the drone card (any drone) and press **Use
-  the mission planned for …**; then **Save…**. A mission in words that names several drones
+- **Make one**: in the **Missions** menu, **New multi-drone mission…** (needs at least two
+  drones on), choose how many (up to the drones that are on), then **Start planning**. The
+  drone card becomes the mission's card: the steps at the top, then the first drone's planner.
+  Plan its part, then **Next**, and the same for the next drone; **Done** checks the last part
+  and shows the whole mission, with **Run now**, **Schedule…** and **Save as a mission…**.
+  Choose a part there to go back and change it. A mission in words that names several drones
   ("drone 1 to the CN Tower, drone 2 circles City Hall") can be saved from its card with
   **Save as a mission…**, and two or three drones flown together show in the history as
   one, also with **Save as a mission…**.
 - **Fly one**: on a saved multi-drone mission, **Choose drones…** picks a drone (that's on)
   for each part, and **Plan it on these drones** loads each part into its drone's planner,
   checked against the buildings from where that drone is. The mission card lists the parts
-  (open one to change it); **Start all** takes control of the drones and starts them
+  (open one to change it); **Run now** takes control of the drones and starts them
   together. If one part can't be planned or a drone is being flown by someone else, none
   start.
 - **No collisions**: before starting, the bridge works out when each part must set off so no

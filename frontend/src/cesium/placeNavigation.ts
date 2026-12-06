@@ -135,7 +135,9 @@ export class PlaceNavigator implements MapApi {
 
   private cancelPick: (() => void) | undefined
 
-  pickLocation = (): Promise<{ lon: number; lat: number } | null> => {
+  cancelPickLocation = () => this.cancelPick?.()
+
+  pickLocation = (): Promise<{ lon: number; lat: number; heightM?: number } | null> => {
     this.cancelPick?.() // only one pick at a time
     return new Promise((resolve) => {
       const { viewer } = this
@@ -145,7 +147,7 @@ export class PlaceNavigator implements MapApi {
       const canvas = viewer.scene.canvas
       canvas.style.cursor = 'crosshair'
 
-      const finish = (result: { lon: number; lat: number } | null) => {
+      const finish = (result: { lon: number; lat: number; heightM?: number } | null) => {
         this.cancelPick = undefined
         window.removeEventListener('keydown', onKey)
         if (!viewer.isDestroyed()) {
@@ -161,12 +163,11 @@ export class PlaceNavigator implements MapApi {
 
       handler.setInputAction((click: { position: Cartesian2 }) => {
         // The 3D surface under the cursor (Google mesh, terrain, buildings), else the ellipsoid.
-        const hit =
-          (viewer.scene.pickPositionSupported ? viewer.scene.pickPosition(click.position) : undefined) ??
-          viewer.camera.pickEllipsoid(click.position)
+        const surface = viewer.scene.pickPositionSupported ? viewer.scene.pickPosition(click.position) : undefined
+        const hit = surface ?? viewer.camera.pickEllipsoid(click.position)
         if (!hit) return // clicked the sky: keep waiting
         const c = Cartographic.fromCartesian(hit)
-        finish({ lon: CesiumMath.toDegrees(c.longitude), lat: CesiumMath.toDegrees(c.latitude) })
+        finish({ lon: CesiumMath.toDegrees(c.longitude), lat: CesiumMath.toDegrees(c.latitude), ...(surface && { heightM: c.height }) })
       }, ScreenSpaceEventType.LEFT_CLICK)
     })
   }

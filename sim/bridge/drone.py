@@ -88,6 +88,14 @@ VELOCITY_STALE_S = 0.5  # no fresh input for this long → hover
 OFFBOARD_IDLE_S = 3.0  # no input for this long → leave offboard, PX4 Hold
 # Geofence (see module docstring).
 FENCE_FILE = os.environ.get("FENCE_FILE", "/data/boundary-fence.geojson")
+# A home picked in the app ("Add a drone"), one file per PX4 instance (px4-home-<instance>.txt:
+# "lat lon altAmsl"), in a folder the PX4 containers also mount: their entrypoint starts PX4
+# there instead of docker-compose.yml's PX4_HOME_*, from then on (resets too).
+HOME_DIR = os.environ.get("HOME_DIR", "/config")
+# Hub's first MAVLink port: drone N's PX4 instance is its port minus this.
+MAVLINK_PORT_BASE = 14540
+# A home this close to the drone's own is the same place (no restart).
+SAME_HOME_M = 1.0
 PX4_MAX_FENCE_POINTS = 63  # PX4 dataman holds 64 fence entries (one is bookkeeping)
 # Return home (see module docstring): at most RETURN_BELOW_CEILING_M under the geofence
 # ceiling, or the return itself breaches it.
@@ -185,6 +193,9 @@ class Drone:
         self.drain_load = 1.0
         self.drain_sent: float | None = None
         self.shell_lock = asyncio.Lock()
+        # One geofence upload at a time: after a reset both the liveness watch and the reset
+        # set PX4 up again, and two uploads at once make PX4 refuse one.
+        self.fence_lock = asyncio.Lock()
         self.shell_prompt = asyncio.Event()
         # Points in the return path uploaded to PX4 (0: none, PX4 returns straight home).
         self.return_path_points = 0
@@ -315,6 +326,10 @@ class Drone:
         return [(lat, lon) for lon, lat, *_ in ring]
 
     async def upload_geofence(self) -> None:
+        async with self.fence_lock:
+            await self._upload_geofence()
+
+    async def _upload_geofence(self) -> None:
         g = self.geofence
         g.update(uploaded=False, error=None)
         try:
@@ -841,6 +856,34 @@ class Drone:
             self.goto_target = (lat, lon, home["altAmslM"] + rel)
         else:
             raise ValueError(f"Unknown action: {action}")
+
+    def px4_instance(self) -> int:
+        """PX4's instance number, from the MAVLink port (udpin://0.0.0.0:14541 → 1)."""
+        port = int(self.mavlink_url.rsplit(":", 1)[-1])
+        return port - MAVLINK_PORT_BASE
+
+    def check_move_home(self, lat: float, lon: float, alt: float) -> bool:
+        """Whether going to this home needs a restart; raises if the drone can't move now."""
+        home = self.s["home"]
+        if home and route._distance_m(home["lat"], home["lon"], lat, lon) < SAME_HOME_M and abs(home["altAmslM"] - alt) < SAME_HOME_M:
+            return False
+        if not self.px4_connected:
+            raise ValueError(f"{self.name}'s PX4 isn't connected yet: try again in a moment")
+        if self.resetting:
+            raise ValueError(f"{self.name} is restarting: try again in a moment")
+        if self.s["inAir"] or self.s["armed"]:
+            raise ValueError(f"Land {self.name} first")
+        return True
+
+    async def move_home(self, lat: float, lon: float, alt: float) -> None:
+        """Restart PX4 at a new home (check_move_home first): written for the PX4 container, then a reset."""
+        path = os.path.join(HOME_DIR, f"px4-home-{self.px4_instance()}.txt")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(f"{lat:.7f} {lon:.7f} {alt:.1f}\n")
+        os.replace(tmp, path)
+        self.log.info("New home %.6f, %.6f, %.1f m AMSL: restarting PX4 there", lat, lon, alt)
+        await self.reset_px4()
 
     async def reset_px4(self) -> None:
         """Restart PX4 so the drone is back on the ground at home (e.g. after a crash)."""

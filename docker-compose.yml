@@ -23,6 +23,10 @@ x-px4: &px4
   tty: true
   # Also how Reset works: the bridge asks PX4 to reboot, PX4 exits, Docker starts it again at home.
   restart: unless-stopped
+  # A home picked in the app ("Add a drone") is written here by the bridge (px4-home-<instance>.txt);
+  # the entrypoint starts PX4 there instead of at the PX4_HOME_* below.
+  volumes:
+    - ./data:/config:ro
 
 services:
   # Homes: Nathan Phillips Square (City Hall), Toronto, ~20 m apart west to east. Altitude

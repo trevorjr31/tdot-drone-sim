@@ -36,7 +36,8 @@ Once logged in (drone messages carry "droneId", see "Drones" below):
                     "routeId"?: str, "points"?: [...],  (flyRoute: the route's points, see route.py)
                     "waitS"?: n, "ignoreTraffic"?: bool,  (flyRoute: start later; skip the traffic check)
                     "group"?: {"id", "name", "size", "part"},  (flyRoute: part of a multi-drone mission)
-                    "enabled"?: bool, "kind"?: "simulation"|"px4"}  (setDroneEnabled: see "Drones")
+                    "enabled"?: bool, "kind"?: "simulation"|"px4",
+                   "home"?: {"lat", "lon", "altM"}}  (setDroneEnabled: see "Drones on and off")
                      Saved routes and schedules (store.py, schedule.py), no PX4 needed: "history"
                      {droneId?, limit?, before?: {startedAt, id}} (viewers too) → "runs" (newest
                      first; "before": the last run of the newer page), "more" (older ones left); "templates" (viewers too) → "templates"; "saveTemplate"
@@ -69,6 +70,10 @@ PX4 is refused for now) or off again (on the ground, flying no route, not flown 
 else). The setting is shared and kept in the store ("enabledDrones"). A drone that's off
 still runs (its PX4 and state carry on, and its status says "enabled": false; the app hides
 it), but every command for it is refused until it's turned on, and its schedules skip.
+Turning one on with a "home" (picked on the map in the app: the ground there, metres above
+sea level, inside the geofence) starts it there: unless it's there already, the bridge
+writes the home for its PX4 container (drone.py, HOME_DIR) and resets it, so PX4 starts
+again at the new home, and keeps it (resets too) until another is picked.
 
 Missions: a multi-drone mission (plans.py, kind "multi") has a part for each of 2 or 3
 drones, each a planned route and how long after the start it sets off. Which drone flies
@@ -760,8 +765,11 @@ class Bridge:
         log.info("Scheduled mission %r on %s, %s, by %s", sc["name"], ", ".join(p["drone"].name for p in parts), schedule.describe(spec), user)
         return sc
 
-    def set_drone_enabled(self, ws: ServerConnection, drone: Drone, on: bool, kind) -> None:
-        """Turn a drone on ("Add a drone": a simulated one; real PX4 isn't supported yet) or off."""
+    def set_drone_enabled(self, ws: ServerConnection, drone: Drone, on: bool, kind, home=None) -> None:
+        """
+        Turn a drone on ("Add a drone": a simulated one; real PX4 isn't supported yet) or off.
+        Turning one on at a home (picked in the app) restarts its PX4 there, unless it's there already.
+        """
         user = self.user_of(ws)["name"]
         if on:
             if kind == "px4":
@@ -770,7 +778,19 @@ class Bridge:
                 raise ValueError("Add a simulated drone")
             if drone.id in self.enabled:
                 return
+            move = None
+            if home is not None:
+                try:
+                    fence = drone.load_fence_points()
+                except (OSError, ValueError, KeyError):
+                    fence = None
+                move = route.parse_home(home, fence)
+                if not drone.check_move_home(*move):
+                    move = None
             self.enabled.add(drone.id)
+            if move:
+                task = asyncio.create_task(drone.move_home(*move))
+                task.add_done_callback(lambda t: t.cancelled() or not t.exception() or log.error("%s: moving home failed: %s", drone.name, t.exception()))
         else:
             if drone.id == self.first_id:
                 raise ValueError(f"{drone.name} is always on")
@@ -922,7 +942,7 @@ class Bridge:
             elif drone is None:
                 raise ValueError(f"Unknown drone: {msg.get('droneId')}")
             elif action == "setDroneEnabled":
-                self.set_drone_enabled(ws, drone, msg.get("enabled") is True, msg.get("kind", "simulation"))
+                self.set_drone_enabled(ws, drone, msg.get("enabled") is True, msg.get("kind", "simulation"), msg.get("home"))
             elif drone.id not in self.enabled:
                 raise ValueError(f"{drone.name} is turned off: add it first")
             elif action == "claim":

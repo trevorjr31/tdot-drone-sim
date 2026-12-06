@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CesiumViewer, type TilesStatus } from './components/CesiumViewer'
 import { DroneHud } from './components/DroneHud'
 import { DronePanel } from './components/DronePanel'
@@ -8,13 +8,17 @@ import { SimSettings } from './components/SimSettings'
 import { LayerList } from './components/LayerList'
 import { SettingsMenu, SettingsSection, TopMenu, TopMenus } from './components/SettingsMenu'
 import { AddDrone } from './components/AddDrone'
+import { HomePicker, type HomePick } from './components/HomePicker'
+import { TORONTO_GEOID_OFFSET_M } from './config'
 import { BottomDock, type DockTab } from './components/BottomDock'
 import { SMALL_SCREEN, useMediaQuery } from './hooks/useMediaQuery'
 import { DronePicker } from './components/DronePicker'
-import { FleetPlan } from './components/FleetPlan'
+import { FleetPlan, MissionStepButtons, MissionSteps } from './components/FleetPlan'
+import { MissionActions } from './components/MissionActions'
 import { RouteLibrary } from './components/RouteLibrary'
 import type { DroneView } from './drone/droneView'
 import { useDrone } from './drone/useDrone'
+import { LANDING_CLEARANCE_M } from './drone/routeSafety'
 import { useFleet } from './drone/useFleet'
 import { useFleetPlan, useFleetSlots } from './drone/useFleetPlan'
 import { droneColour } from './drone/droneColours'
@@ -56,17 +60,79 @@ function App() {
   const slots = [d1, d2, d3]
   useFleetSlots(fleetPlan, slots)
   const drone = slots[selectedId - 1] ?? d1
+  // A new mission for several drones, planned a drone at a time on one card: the drone being planned now.
+  const plan = fleetPlan.plan
+  const building = plan?.kind === 'build' && !plan.started
+  const stepId = building && plan.step < plan.droneIds.length ? plan.droneIds[plan.step] : null
+  const panelDrone = stepId !== null ? slots[stepId - 1] : drone
 
   // Drones that are off are hidden everywhere; "Add a drone" turns the next one on.
   const canFly = fleet.auth.user?.role === 'pilot'
   const offDrones = fleet.all.filter((d) => !d.enabled)
   const { setEnabled, select } = fleet
+  // Adding a drone: its home picked on the map (clear of buildings and the other drones), then turned on there.
+  const [homePick, setHomePick] = useState<HomePick | null>(null)
+  const { buildingNear } = d1
+  const dronesAt = fleet.drones.map((d) => {
+    const st = slots[d.id - 1].hud?.state
+    return st && { name: d.name, lat: st.lat, lon: st.lon }
+  })
+  const dronesAtRef = useRef(dronesAt)
+  useEffect(() => {
+    dronesAtRef.current = dronesAt
+  })
+  const pickHome = useCallback(
+    async (id: number, name: string) => {
+      if (!mapApi) return
+      setHomePick({ id, name, phase: 'picking', home: null, problem: null, error: null })
+      const at = await mapApi.pickLocation()
+      if (!at) {
+        setHomePick((h) => (h?.id === id && h.phase === 'picking' ? null : h))
+        return
+      }
+      mapApi.showPlace({ id: 'drone-home', kind: 'preset', title: `${name} starts here`, target: { type: 'point', lon: at.lon, lat: at.lat } })
+      let problem: string | null = null
+      if (at.heightM === undefined) problem = 'Couldn’t find the ground there: zoom in and pick again.'
+      const near = problem ? null : await buildingNear(at)
+      if (near)
+        problem =
+          near.distanceM <= 0
+            ? `That’s on ${near.name ?? 'a building'}: pick open ground at least ${LANDING_CLEARANCE_M} m from any building.`
+            : `${near.name ?? 'A building'} is only ${Math.round(near.distanceM)} m away: pick a spot at least ${LANDING_CLEARANCE_M} m from any building.`
+      const other = dronesAtRef.current.find((o) => o && distanceM(o, at) < HOME_SPACING_M)
+      if (!problem && other) problem = `${other.name} is only ${Math.round(distanceM(other, at))} m away: pick a spot at least ${HOME_SPACING_M} m from the other drones.`
+      const home = at.heightM === undefined ? null : { lat: at.lat, lon: at.lon, altM: Math.round((at.heightM - TORONTO_GEOID_OFFSET_M) * 10) / 10 }
+      setHomePick((h) => (h?.id === id ? { ...h, phase: 'confirm', home, problem } : h))
+    },
+    [mapApi, buildingNear],
+  )
   const addDrone = useCallback(
     async (id: number) => {
-      await setEnabled(id, true)
-      select(id)
+      const d = fleet.all.find((x) => x.id === id)
+      void pickHome(id, d?.name ?? `Drone ${id}`)
     },
-    [setEnabled, select],
+    [fleet.all, pickHome],
+  )
+  const confirmHome = async () => {
+    const h = homePick
+    if (!h?.home) return
+    setHomePick({ ...h, phase: 'adding', error: null })
+    try {
+      await setEnabled(h.id, true, h.home)
+      mapApi?.clearPin()
+      setHomePick(null)
+      select(h.id)
+    } catch (e) {
+      setHomePick({ ...h, phase: 'confirm', error: e instanceof Error ? e.message : String(e) })
+    }
+  }
+  const cancelHome = () => {
+    mapApi?.cancelPickLocation()
+    mapApi?.clearPin()
+    setHomePick(null)
+  }
+  const homeCard = homePick && (
+    <HomePicker pick={homePick} onAdd={() => void confirmHome()} onPickAgain={() => void pickHome(homePick.id, homePick.name)} onCancel={cancelHome} />
   )
   const onIds = fleet.drones.map((d) => d.id).join()
   useEffect(() => {
@@ -92,7 +158,7 @@ function App() {
 
   // The search box lives in the drone card's Plan a route step: a chosen place is marked
   // on the map and becomes the route's destination.
-  const { routeToPlace } = drone
+  const { routeToPlace } = panelDrone
   const searchApi = useMemo<MapApi | null>(
     () =>
       mapApi && {
@@ -131,14 +197,11 @@ function App() {
 
   // The drone card (with a mission card for several drones above it), the readouts: in the
   // sidebar and bottom right, or on small screens one at a time in a dock along the bottom.
-  const fleetCard = fleetPlan.plan && (
-    <FleetPlan
-      plan={fleetPlan.plan}
-      items={fleetPlan.plan.droneIds.map((id) => {
-        const slot = slots[id - 1]
-        const p = slot.panel.px4
-        return {
-          id,
+  const planItems = (plan?.droneIds ?? []).map((id) => {
+      const slot = slots[id - 1]
+      const p = slot.panel.px4
+      return {
+        id,
           name: p.name,
           compose: p.compose,
           stops: p.routeStops.length,
@@ -146,12 +209,20 @@ function App() {
           inAir: slot.panel.inAir,
           controller: slot.controller,
           mine: slot.mine,
-          result: fleetPlan.plan?.results[id],
+          result: plan?.results[id],
         }
-      })}
+      })
+  // Its review once every part is planned (choosing a part goes back to that step), or a mission from words or a saved one.
+  const fleetCard = plan && stepId === null && (
+    <FleetPlan
+      plan={plan}
+      items={planItems}
       timeZone={library.timeZone}
       canEdit={canFly}
-      onSelect={fleet.select}
+      onSelect={(id) => {
+        if (building) fleetPlan.edit(plan.droneIds.indexOf(id))
+        select(id)
+      }}
       onStartAll={() => void fleetPlan.startAll()}
       onSchedule={async (name, spec) => {
         const s = await fleetPlan.scheduleAll(name, spec)
@@ -167,7 +238,56 @@ function App() {
       onClose={fleetPlan.close}
     />
   )
-  const dronePanel = <DronePanel {...drone.panel} routeSearch={<SearchBox api={searchApi} />} />
+  // The viewed drone's part in a mission for several drones (not flown yet), if it has one.
+  const part = plan && !plan.started ? plan.droneIds.indexOf(selectedId) : -1
+  const missionCard = plan &&
+    stepId !== null && {
+      header: <MissionSteps plan={plan} items={planItems} onSelect={(id) => {
+        fleetPlan.edit(plan.droneIds.indexOf(id))
+        select(id)
+      }} />,
+      footer: (
+        <MissionStepButtons
+          plan={plan}
+          items={planItems}
+          onNext={async () => {
+            const id = await fleetPlan.next()
+            if (id !== null) select(id)
+          }}
+          onBack={() => {
+            const id = fleetPlan.back()
+            if (id !== null) select(id)
+          }}
+          onCancel={fleetPlan.cancel}
+        />
+      ),
+    }
+  const plannedRoute = drone.library.plannedRoute
+  const dronePanel = building && stepId === null ? null : (
+    <DronePanel
+      {...panelDrone.panel}
+      routeSearch={<SearchBox api={searchApi} />}
+      mission={missionCard || null}
+      routeActions={
+        canFly &&
+        plannedRoute &&
+        part < 0 && (
+          <MissionActions
+            planned={plannedRoute}
+            droneName={viewedName}
+            timeZone={library.timeZone}
+            scheduleBlocked={!drone.mine ? `Take control of ${viewedName} first` : scheduleBlocked}
+            onSave={library.save}
+            onSchedule={async (name, spec) => {
+              const s = await drone.library.schedule(name, spec)
+              await library.refresh()
+              return s
+            }}
+          />
+        )
+      }
+    />
+  )
   const hudProps = { info: drone.hud, collision: drone.collision, battery: drone.battery }
 
   return (
@@ -204,6 +324,7 @@ function App() {
             {canFly && <AddDrone variant="tile" off={offDrones} onAdd={addDrone} />}
           </DronePicker>
         )}
+        {!small && homeCard}
         {!small && fleetCard}
         {!small && dronePanel}
       </aside>
@@ -238,8 +359,23 @@ function App() {
             onLoad={(plan, from, source) => {
               if (drone.library.loadPlan(plan, from, source)) setLibraryOpen(false)
             }}
-            planned={drone.library.plannedRoute}
-            scheduleBlocked={scheduleBlocked}
+            onNewMission={(count) => {
+              // The first drones that are on and free (not flown by someone else, nor flying a mission).
+              const free = fleet.drones.filter((d) => {
+                const slot = slots[d.id - 1]
+                return !(slot.controller && !slot.mine) && !slot.library.autopilot
+              })
+              if (free.length < count) return `Only ${free.length} of the drones ${free.length === 1 ? 'is' : 'are'} free now`
+              const ids = free.slice(0, count).map((d) => d.id)
+              try {
+                fleetPlan.startBuild(ids)
+              } catch (e) {
+                return e instanceof Error ? e.message : String(e)
+              }
+              select(ids[0])
+              setLibraryOpen(false)
+              return null
+            }}
             canEdit={fleet.auth.user?.role === 'pilot'}
             onSave={library.save}
             enabledDrones={fleet.drones}
@@ -254,11 +390,6 @@ function App() {
               return null
             }}
             onDelete={library.remove}
-            onSchedule={async (name, spec) => {
-              const s = await drone.library.schedule(name, spec)
-              await library.refresh()
-              return s
-            }}
             onPauseSchedule={library.pauseSchedule}
             onRunSchedule={library.runSchedule}
             onDeleteSchedule={library.removeSchedule}
@@ -375,6 +506,7 @@ function App() {
           onTab={setDockTab}
           drone={
             <>
+              {homeCard}
               {fleetCard}
               {dronePanel}
             </>
@@ -402,6 +534,16 @@ function App() {
 }
 
 const HUD_KEY = 'tdot.hudVisible'
+
+/** How far apart drones' homes must be. */
+const HOME_SPACING_M = 10
+
+/** Metres between two points (flat: they're close). */
+function distanceM(a: { lat: number; lon: number }, b: { lat: number; lon: number }): number {
+  const dy = (a.lat - b.lat) * 111_320
+  const dx = (a.lon - b.lon) * 111_320 * Math.cos((a.lat * Math.PI) / 180)
+  return Math.hypot(dx, dy)
+}
 
 /** Flight readouts on/off, remembered in this browser (on by default). */
 function loadHudVisible(): boolean {

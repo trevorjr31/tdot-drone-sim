@@ -30,6 +30,9 @@ import type { DroneSource, DroneState } from './types'
  * it expires, on Log out, or when the user is removed or given a new password (users.py).
  */
 
+/** Where a simulated drone starts: the ground there, in metres above sea level. */
+export type DroneHome = { lat: number; lon: number; altM: number }
+
 export type BridgeStatus =
   /** Not trying to connect (another source is selected). */
   | 'idle'
@@ -498,8 +501,9 @@ export class BridgeConnection {
   }
 
   /** Turn a drone on (a simulated one; "px4" is refused for now) or off. */
-  setDroneEnabled(droneId: number, enabled: boolean, kind: 'simulation' | 'px4' = 'simulation'): Promise<unknown> {
-    return this.send('setDroneEnabled', { droneId, enabled, kind }, COMMAND_TIMEOUT_MS, 'No reply from the bridge')
+  /** On or off; turning a simulated drone on at `home` (ground AMSL) restarts its PX4 there if it's elsewhere. */
+  setDroneEnabled(droneId: number, enabled: boolean, kind: 'simulation' | 'px4' = 'simulation', home?: DroneHome): Promise<unknown> {
+    return this.send('setDroneEnabled', { droneId, enabled, kind, ...(home && { home }) }, COMMAND_TIMEOUT_MS, 'No reply from the bridge')
   }
 
   pauseSchedule(scheduleId: number, paused: boolean): Promise<unknown> {
