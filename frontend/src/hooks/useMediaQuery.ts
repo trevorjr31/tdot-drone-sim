@@ -15,3 +15,10 @@ export function useMediaQuery(query: string): boolean {
 
 /** Phones (and very narrow windows): the drone card and the readouts share a dock at the bottom. */
 export const SMALL_SCREEN = '(max-width: 640px)'
+
+/**
+ * Probably has a keyboard: a mouse or trackpad is there. Browsers can't tell whether a
+ * keyboard is attached, but phones and touch-only tablets have no fine pointer, while laptops
+ * and tablets with a keyboard case (trackpad) do. Free fly needs the keyboard.
+ */
+export const HAS_KEYBOARD = '(any-pointer: fine)'

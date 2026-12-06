@@ -9,6 +9,7 @@ import {
   ScreenSpaceEventType,
   Terrain,
   Viewer,
+  type Cesium3DTileset,
   type CustomDataSource,
 } from 'cesium'
 import 'cesium/Build/Cesium/Widgets/widgets.css'
@@ -31,6 +32,15 @@ export type TilesStatus =
 
 export type TilesSource = 'google' | 'ion'
 
+/** How far the first view has got: the map tiles for it streamed in, the viewed drone placed and drawn. */
+export type SceneProgress = { tiles: boolean; drone: boolean }
+
+/** Both done for this long (the camera settles on the drone, and tiles can still start loading)... */
+const READY_STEADY_MS = 1000
+/** ...or this long since the start, whatever's still loading: the loading screen never stays for good. */
+const READY_TIMEOUT_MS = 45_000
+const READY_CHECK_MS = 250
+
 type Props = {
   /** Cesium ion and Google keys (from the bridge, after logging in). Read once, when the viewer is made. */
   mapKeys: MapKeys
@@ -45,6 +55,12 @@ type Props = {
   activeDroneId?: number
   /** Called with the drone views once created, in droneSources order (and [] when they go away). */
   onDroneViews?: (views: DroneView[]) => void
+  /** Whether the viewed drone is expected to show up (PX4 is connected): if not, the map alone will do. */
+  waitForDrone?: boolean
+  /** While the first view loads, whenever a part of it finishes. */
+  onSceneProgress?: (progress: SceneProgress) => void
+  /** Once, when the first view is ready (or after READY_TIMEOUT_MS): the loading screen goes. */
+  onSceneReady?: () => void
 }
 
 /** Cesium objects behind each toggleable layer, filled in as they finish loading. */
@@ -69,6 +85,9 @@ export function CesiumViewer({
   droneSources,
   activeDroneId,
   onDroneViews,
+  waitForDrone = false,
+  onSceneProgress,
+  onSceneReady,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
   const handles = useRef<LayerHandles>({})
@@ -89,6 +108,14 @@ export function CesiumViewer({
   const onDroneViewsRef = useRef(onDroneViews)
   onDroneViewsRef.current = onDroneViews
   const droneViews = useRef<{ id: number; view: DroneView }[]>([])
+  const waitForDroneRef = useRef(waitForDrone)
+  const onSceneProgressRef = useRef(onSceneProgress)
+  const onSceneReadyRef = useRef(onSceneReady)
+  useEffect(() => {
+    waitForDroneRef.current = waitForDrone
+    onSceneProgressRef.current = onSceneProgress
+    onSceneReadyRef.current = onSceneReady
+  })
 
   // Only the drone being viewed drives the camera. With none (e.g. picking a new drone's
   // home), the camera is free: drag pans, and zoom and tilt work as on any map.
@@ -178,26 +205,53 @@ export function CesiumViewer({
     // Dev only: lets you poke at the scene from the browser console (window.viewer).
     if (import.meta.env.DEV) (window as unknown as { viewer: Viewer }).viewer = viewer
 
+    // --- The first view: ready once its tiles have streamed in and the viewed drone is drawn ---
+    let tileset: Cesium3DTileset | null = null
+    let tilesFailed = false
+    const started = performance.now()
+    let steadySince: number | null = null
+    let last = ''
+    const readyCheck = window.setInterval(() => {
+      if (viewer.isDestroyed()) return
+      const now = performance.now()
+      const tiles = tilesFailed || (tileset !== null && tileset.tilesLoaded)
+      const followed = droneViews.current.find((d) => d.id === activeDroneRef.current)?.view
+      const drone = !waitForDroneRef.current || !followed || followed.isDrawn()
+      const key = `${tiles} ${drone}`
+      if (key !== last) {
+        last = key
+        onSceneProgressRef.current?.({ tiles, drone })
+      }
+      steadySince = tiles && drone ? (steadySince ?? now) : null
+      if ((steadySince !== null && now - steadySince >= READY_STEADY_MS) || now - started >= READY_TIMEOUT_MS) {
+        window.clearInterval(readyCheck)
+        onSceneReadyRef.current?.()
+      }
+    }, READY_CHECK_MS)
+
     // --- Google Photorealistic 3D Tiles (always on: this is the map) ---
     const source: TilesSource | null = hasGoogleKey ? 'google' : hasIon ? 'ion' : null
     if (!source) {
+      tilesFailed = true
       report({ state: 'error', source: null, message: 'No Cesium ion token or Google Maps key set.' })
     } else {
       report({ state: 'loading', source })
       // With a Google key, tiles stream straight from Google; otherwise from Cesium ion.
       loadPhotorealisticTiles(hasGoogleKey ? keys.googleMapsApiKey : undefined)
-        .then((tileset) => {
+        .then((loaded) => {
           if (viewer.isDestroyed()) {
-            tileset.destroy()
+            loaded.destroy()
             return
           }
-          viewer.scene.primitives.add(tileset)
+          viewer.scene.primitives.add(loaded)
+          tileset = loaded
           // The Google mesh includes its own ground, so hide the globe underneath it.
           viewer.scene.globe.show = false
           report({ state: 'ready', source })
         })
         .catch((err: unknown) => {
           console.error('Failed to load Google Photorealistic 3D Tiles', err)
+          tilesFailed = true
           if (viewer.isDestroyed()) return
           report({ state: 'error', source, message: err instanceof Error ? err.message : String(err) })
         })
@@ -236,6 +290,7 @@ export function CesiumViewer({
 
     // React StrictMode mounts effects twice in dev, so always clean up.
     return () => {
+      window.clearInterval(readyCheck)
       onMapReadyRef.current?.(null)
       onDroneViewsRef.current?.([])
       for (const { view } of droneViews.current) view.destroy()

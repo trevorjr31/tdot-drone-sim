@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import type { FlyToTarget } from '../drone/droneView'
+import { HAS_KEYBOARD, useMediaQuery } from '../hooks/useMediaQuery'
 import { formatMinutes, type BatteryInfo } from '../drone/battery'
 import type { SimConfig } from '../drone/simConfig'
 import type { BridgeStatus, GeofenceStatus, Px4Command, Px4CommandParams } from '../drone/px4Bridge'
@@ -302,11 +303,14 @@ function TakeControl(p: Props['px4'] & { flying: boolean }) {
 
 /** Step 1: how do you want to fly? */
 function ChooseMission(p: Props['px4'] & { ready: boolean }) {
+  // Free fly is keyboard only for now: on a phone or touch-only tablet it would take off
+  // with nothing to steer it.
+  const keyboard = useMediaQuery(HAS_KEYBOARD)
   return (
     <div className="drone-panel__choices">
-      <button type="button" className="drone-panel__choice" onClick={p.onFreeFly} disabled={!p.ready || p.busy !== null}>
+      <button type="button" className="drone-panel__choice" onClick={p.onFreeFly} disabled={!p.ready || p.busy !== null || !keyboard}>
         <strong>Free fly</strong>
-        <span>Take off now and fly with the keyboard</span>
+        <span>{keyboard ? 'Take off now and fly with the keyboard' : 'Needs a keyboard: not on touch screens yet'}</span>
       </button>
       <button type="button" className="drone-panel__choice" onClick={p.onPlanRoute} disabled={!p.ready}>
         <strong>Plan a mission</strong>
@@ -569,6 +573,7 @@ function ComposeBox({ status, onCompose, onClear }: { status: ComposeStatus; onC
 /** Manual flight (free fly, or after taking over from the autopilot): stop/return/land and keyboard. */
 function FlightControls(p: Props['px4']) {
   const busy = p.busy !== null
+  const keyboard = useMediaQuery(HAS_KEYBOARD)
   const [confirmLand, setConfirmLand] = useState(false)
   const below = confirmLand ? p.overBuilding : null
   const land = () => (p.overBuilding ? setConfirmLand(true) : p.onCommand('land'))
@@ -619,32 +624,36 @@ function FlightControls(p: Props['px4']) {
         <div className="drone-panel__hint">Taking off… the controls unlock once airborne.</div>
       )}
 
-      <div className={`drone-panel__keys${p.keysActive ? ' is-active' : ''}`} aria-label="Keyboard flying">
-        <div className="drone-panel__label">Keyboard {p.keysActive ? '· flying' : ''}</div>
-        <dl>
-          <dt>
-            <kbd>W</kbd>
-            <kbd>S</kbd>
-          </dt>
-          <dd>forward / back</dd>
-          <dt>
-            <kbd>A</kbd>
-            <kbd>D</kbd>
-          </dt>
-          <dd>slide left / right</dd>
-          <dt>
-            <kbd>←</kbd>
-            <kbd>→</kbd>
-          </dt>
-          <dd>turn</dd>
-          <dt>
-            <kbd>Space</kbd>
-            <kbd>Shift</kbd>
-          </dt>
-          <dd>up / down</dd>
-        </dl>
-        <div className="drone-panel__hint">Let go to hover. Idle for 3 s hands back to Hold.</div>
-      </div>
+      {keyboard ? (
+        <div className={`drone-panel__keys${p.keysActive ? ' is-active' : ''}`} aria-label="Keyboard flying">
+          <div className="drone-panel__label">Keyboard {p.keysActive ? '· flying' : ''}</div>
+          <dl>
+            <dt>
+              <kbd>W</kbd>
+              <kbd>S</kbd>
+            </dt>
+            <dd>forward / back</dd>
+            <dt>
+              <kbd>A</kbd>
+              <kbd>D</kbd>
+            </dt>
+            <dd>slide left / right</dd>
+            <dt>
+              <kbd>←</kbd>
+              <kbd>→</kbd>
+            </dt>
+            <dd>turn</dd>
+            <dt>
+              <kbd>Space</kbd>
+              <kbd>Shift</kbd>
+            </dt>
+            <dd>up / down</dd>
+          </dl>
+          <div className="drone-panel__hint">Let go to hover. Idle for 3 s hands back to Hold.</div>
+        </div>
+      ) : (
+        <div className="drone-panel__hint">Flying by hand needs a keyboard. Here: Hold, Return, Land or Plan a mission.</div>
+      )}
 
       <button type="button" className="btn btn--block" disabled={!p.canFly} onClick={p.onPlanRoute}>
         Plan a mission

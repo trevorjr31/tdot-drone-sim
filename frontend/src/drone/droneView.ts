@@ -242,6 +242,11 @@ export class DroneView {
     this.cleanups.push(viewer.scene.preRender.addEventListener(() => this.onFrame()))
   }
 
+  /** Placed from a state and drawn (its model's primitives are ready): the loading screen waits for this. */
+  isDrawn(): boolean {
+    return this.hasPose && this.body.ready
+  }
+
   /** Show or hide the drone and everything drawn for it (a drone that's turned off is hidden). */
   setVisible(on: boolean) {
     if (on === this.visible) return

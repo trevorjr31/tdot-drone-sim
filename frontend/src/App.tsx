@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { CesiumViewer, type TilesStatus } from './components/CesiumViewer'
+import { CesiumViewer, type SceneProgress, type TilesStatus } from './components/CesiumViewer'
+import { LoadingScreen } from './components/LoadingScreen'
 import { DroneHud } from './components/DroneHud'
 import { DronePanel } from './components/DronePanel'
 import { GeofenceInfo } from './components/GeofenceInfo'
@@ -31,6 +32,10 @@ type LayerStatuses = Partial<Record<LayerId, { status: LayerStatus; message?: st
 
 function App() {
   const [tilesStatus, setTilesStatus] = useState<TilesStatus | null>(null)
+  // The first view loading: the loading screen stays until it's ready.
+  const [sceneProgress, setSceneProgress] = useState<SceneProgress | null>(null)
+  const [sceneReady, setSceneReady] = useState(false)
+  const onSceneReady = useCallback(() => setSceneReady(true), [])
   const [visibility, setVisibility] = useState<LayerVisibility>(loadVisibility)
   const [layerStatus, setLayerStatus] = useState<LayerStatuses>({})
   const [mapApi, setMapApi] = useState<MapApi | null>(null)
@@ -68,6 +73,8 @@ function App() {
 
   // Drones that are off are hidden everywhere; "Add a drone" turns the next one on.
   const canFly = fleet.auth.user?.role === 'pilot'
+  // The loading screen waits for the viewed drone only when PX4 is there to place it.
+  const waitForDrone = fleet.auth.status === 'connected' && fleet.drones.some((d) => d.id === selectedId)
   const offDrones = fleet.all.filter((d) => !d.enabled)
   const { setEnabled, select } = fleet
   // Adding a drone: its home picked on the map (clear of buildings and the other drones), then turned on there.
@@ -315,6 +322,9 @@ function App() {
           // Picking a new drone's home: no drone holds the camera, so the map can be roamed.
           activeDroneId={homePick && homePick.phase !== 'type' ? undefined : selectedId}
           onDroneViews={setDroneViews}
+          waitForDrone={waitForDrone}
+          onSceneProgress={setSceneProgress}
+          onSceneReady={onSceneReady}
         />
       )}
       <aside className="sidebar">
@@ -532,7 +542,6 @@ function App() {
       ) : (
         <DroneHud {...hudProps} showReadouts={hudVisible} />
       )}
-      {tilesStatus?.state === 'loading' && <div className="banner banner-info">Loading 3D Toronto…</div>}
       {tilesStatus?.state === 'error' && (
         <div className="banner">
           Couldn't load photorealistic 3D tiles{tilesStatus.source ? ` (via ${tilesStatus.source})` : ''}:{' '}
@@ -543,7 +552,11 @@ function App() {
         </div>
       )}
       {dataError && <div className="banner banner-bottom">City of Toronto layers unavailable: {dataError}</div>}
-      {fleet.auth.status === 'login-needed' && <LoginScreen onLogin={fleet.auth.login} />}
+      {fleet.auth.status === 'login-needed' ? (
+        <LoginScreen onLogin={fleet.auth.login} />
+      ) : (
+        <LoadingScreen status={fleet.auth.status} progress={sceneProgress} withDrone={waitForDrone} done={sceneReady} />
+      )}
     </>
   )
 }
