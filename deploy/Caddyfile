@@ -1,12 +1,18 @@
-# HTTPS for the app (Caddy gets and renews the Let's Encrypt certificate itself), its files,
-# and the bridge's WebSocket at /ws. DOMAIN comes from /srv/tdot/.env (e.g. drone.example.com).
+# tdot-web: the app's files, the bridge's WebSocket at /ws, and the security headers. Plain
+# HTTP: the server's edge proxy (/srv/proxy/Caddyfile) does HTTPS for DOMAIN and sends it here:
+#
+#   drone.example.com {
+#   	reverse_proxy tdot-web:80
+#   }
+#
+# DOMAIN comes from /srv/tdot/.env (e.g. drone.example.com); it's only used in the CSP here.
 
-{$DOMAIN} {
+:80 {
 	encode zstd gzip
 
 	# The bridge. Only /ws goes through: its plain-HTTP /healthz stays local.
 	handle /ws* {
-		reverse_proxy 127.0.0.1:8765
+		reverse_proxy bridge:8765
 	}
 
 	handle {

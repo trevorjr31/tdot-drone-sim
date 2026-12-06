@@ -1,9 +1,11 @@
 # Production: the same three simulated drones and bridge as ../docker-compose.yml, from images
-# CI built (no building on the server), plus Caddy for HTTPS and the app's files.
+# CI built (no building on the server), plus a small Caddy ("web") serving the app's files and
+# /ws. HTTPS is the server's edge proxy's job (/srv/proxy: Caddy on 80/443 for every site on the
+# server); it reaches "web" as tdot-web:80 over the shared "web" Docker network.
 # Lives on the server as /srv/tdot/docker-compose.yml, next to:
 #
 #   .env          DOMAIN, IMAGE_PREFIX, IMAGE_TAG, ANTHROPIC_API_KEY (chmod 600; see deploy/README.md)
-#   Caddyfile     from deploy/Caddyfile
+#   Caddyfile     from deploy/Caddyfile (tdot-web's: files, /ws, headers)
 #   www/          the built app (frontend/dist), City data included (www/data/toronto)
 #   data/         the bridge's database, sim config and drone homes (back this up: backup.sh)
 #
@@ -66,8 +68,9 @@ services:
   bridge:
     image: ${IMAGE_PREFIX}/tdot-bridge:${IMAGE_TAG}
     container_name: tdot-bridge
-    # Localhost only: Caddy forwards wss://DOMAIN/ws here. Docker's published ports skip the
-    # firewall, so never publish this on 0.0.0.0.
+    # Not on the shared "web" network: only tdot-web reaches it (as bridge:8765, for /ws).
+    # Published on localhost for remote-deploy.sh's health check; Docker's published ports skip
+    # the firewall, so never publish this on 0.0.0.0.
     ports:
       - "127.0.0.1:8765:8765"
     volumes:
@@ -91,22 +94,24 @@ services:
     restart: unless-stopped
     logging: *logging
 
-  caddy:
+  web:
     image: caddy:2
-    container_name: tdot-caddy
-    # On the host's network: it listens on 80/443 and reaches the bridge on 127.0.0.1:8765.
-    network_mode: host
+    container_name: tdot-web
+    # Plain HTTP on :80, nothing published: the edge proxy sends drone.DOMAIN here and does
+    # HTTPS. On "default" too, to reach the bridge.
+    networks:
+      - default
+      - web
     environment:
       DOMAIN: "${DOMAIN}"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./www:/srv/www:ro
-      # Its certificates (Let's Encrypt), kept over restarts.
-      - caddy-data:/data
-      - caddy-config:/config
     restart: unless-stopped
     logging: *logging
 
-volumes:
-  caddy-data:
-  caddy-config:
+networks:
+  # Made by the edge proxy (/srv/proxy/docker-compose.yml): start that first.
+  web:
+    external: true
+    name: web

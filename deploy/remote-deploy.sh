@@ -5,8 +5,8 @@
 #   FORCE=1 ./remote-deploy.sh IMAGE_TAG  even with a drone flying or a schedule due
 #   IMAGE_PREFIX=ghcr.io/owner ./remote-deploy.sh IMAGE_TAG   (CI passes it; kept in .env)
 #
-# Before it, CI has copied the built app to incoming/ and this file, the compose file and the
-# Caddyfile next to it. Restarting the bridge restarts the drones' PX4s too (they share its
+# Before it, CI has copied the built app to incoming/ and this file, the compose file and
+# tdot-web's Caddyfile next to it. Restarting the bridge restarts the drones' PX4s too (they share its
 # network), which would drop a drone in the air, so it first asks the bridge (GET /healthz)
 # and stops if any drone is flying or a schedule is due within SCHEDULE_MARGIN_S.
 set -euo pipefail
@@ -62,7 +62,10 @@ if [[ -d incoming ]]; then
   rsync -a --delete --delay-updates incoming/ www/
 fi
 
-# 4. Containers. A new bridge means new PX4s too (they live in its network).
+# 4. Containers. A new bridge means new PX4s too (they live in its network). tdot-web joins
+# the edge proxy's "web" network, so that has to exist.
+docker network inspect web >/dev/null 2>&1 ||
+  { echo "No \"web\" Docker network: start the edge proxy first (/srv/proxy)" >&2; exit 1; }
 before="$(docker inspect -f '{{.Id}}' tdot-bridge 2>/dev/null || true)"
 docker compose pull --quiet
 docker compose up -d --remove-orphans
@@ -71,7 +74,7 @@ if [[ -n "$before" && "$before" != "$after" ]]; then
   echo "Bridge replaced: restarting the PX4s in its network"
   docker compose up -d --force-recreate --no-deps px4-1 px4-2 px4-3
 fi
-docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile
+docker compose exec -T web caddy reload --config /etc/caddy/Caddyfile
 
 # 5. Up again, with every drone that's on connected to its PX4?
 for _ in $(seq 1 45); do

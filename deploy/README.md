@@ -4,19 +4,21 @@ How the app runs on a single server (an OVH VPS at drone.trevorharvey.com here),
 gets there from GitHub, and how to keep it safe and backed up.
 
 ```
-Internet ──443──▶ Caddy (HTTPS, Let's Encrypt)
-                   ├─ /      → www/: the built app and the City data
-                   └─ /ws    → the bridge, 127.0.0.1:8765 (WebSocket)
-                 bridge + px4-1..3 in Docker (PX4's MAVLink never leaves the bridge's network)
-                 data/: the SQLite database, sim config, drone homes  →  backup.sh
+Internet ──443──▶ edge proxy: Caddy in /srv/proxy (HTTPS for every site on the server)
+                   ├─ trevorharvey.com        → portfolio
+                   └─ drone.trevorharvey.com  → tdot-web:80   (over the shared "web" network)
+                        tdot-web (Caddy): /    → www/: the built app and the City data
+                                          /ws  → bridge:8765 (WebSocket)
+                        bridge + px4-1..3 (PX4's MAVLink never leaves the bridge's network)
+                        data/: the SQLite database, sim config, drone homes  →  backup.sh
 ```
 
 Files here, and where they go on the server (`/srv/tdot`):
 
 | Here | On the server | What |
 | --- | --- | --- |
-| `compose.prod.yml` | `docker-compose.yml` | Caddy, the bridge, three simulated drones, from CI's images |
-| `Caddyfile` | `Caddyfile` | HTTPS, the app's files, `/ws`, security headers |
+| `compose.prod.yml` | `docker-compose.yml` | tdot-web, the bridge, three simulated drones, from CI's images |
+| `Caddyfile` | `Caddyfile` | tdot-web: the app's files, `/ws`, security headers |
 | `remote-deploy.sh` | `remote-deploy.sh` | puts a release live, unless a drone is flying |
 | `backup.sh` | `backup.sh` | nightly backup of `data/` |
 | `env.example` | `.env` (you write it once) | domain, Anthropic and map keys, backup settings |
@@ -53,7 +55,26 @@ dpkg-reconfigure -plow unattended-upgrades
 ```
 
 Docker's published ports go round ufw, which is why the bridge is published on 127.0.0.1
-only (compose.prod.yml); nothing else is published. Caddy uses the host's network for 80/443.
+only (compose.prod.yml); nothing else of the app's is published. 80/443 belong to the edge
+proxy.
+
+**The edge proxy** (already on this server, in `/srv/proxy`): Caddy on 80/443 with the shared
+`web` Docker network, doing HTTPS for each site. Add the app to `/srv/proxy/Caddyfile`:
+
+```
+drone.trevorharvey.com {
+	reverse_proxy tdot-web:80
+}
+```
+
+then check and reload it (the other sites stay up):
+
+```bash
+cd /srv/proxy && docker compose exec caddy caddy validate --config /etc/caddy/Caddyfile \
+  && docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile
+```
+
+Until the first deploy starts tdot-web, that site answers 502.
 
 **Docker** (from Docker's own repository: https://docs.docker.com/engine/install/ubuntu/),
 then let the deploy user run it:
@@ -125,7 +146,7 @@ while a drone is flying, waiting to fly, or a schedule is due within 10 minutes*
 the bridge restarts the PX4s too (they share its network), which drops a drone in the air.
 The job then fails with "Not deploying: flying: Drone 1"; run it again later from
 **Actions → Deploy → Run workflow**, or tick **force** there to go ahead anyway. Otherwise it
-switches the images and the app's files, restarts what changed, reloads Caddy and waits
+switches the images and the app's files, restarts what changed, reloads tdot-web and waits
 until every drone that's on is connected to its PX4 again.
 
 The flight tests (`sim.yml`, PX4 flying through the bridge) run on their own when the sim
@@ -144,7 +165,7 @@ cd /srv/tdot && docker compose exec bridge python users.py add <name> --role pil
 `./remote-deploy.sh <an earlier commit>` puts that one back (its app files stay as they are;
 re-run that commit's workflow to get both).
 
-**Looking at it**: `docker compose ps`, `docker compose logs -f bridge` (or `caddy`), and
+**Looking at it**: `docker compose ps`, `docker compose logs -f bridge` (or `web`; HTTPS and access logs are the edge proxy's), and
 `curl -s 127.0.0.1:8765/healthz`. Logs are capped at 50 MB per container. For a check from
 outside, point an uptime monitor at `https://drone.trevorharvey.com/`.
 
@@ -176,7 +197,7 @@ site can't use a visitor's browser to talk to it; scripts without a browser stil
 user's login. Passwords are scrypt hashes, sessions are random tokens stored hashed, and five
 wrong passwords lock a name for 5 minutes.
 
-**Headers** (Caddyfile): HSTS, no framing, no sniffing, a strict referrer policy and a
+**Headers** (tdot-web's Caddyfile): HSTS, no framing, no sniffing, a strict referrer policy and a
 content security policy that only lets the page load from itself, Cesium ion, Google's tiles,
 Bing (Cesium's base map) and OpenStreetMap. It has to allow `'unsafe-eval'`: Cesium's info box
 uses Knockout, which compiles its bindings at runtime; scripts still only come from the site.
