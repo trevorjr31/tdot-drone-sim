@@ -186,6 +186,24 @@ export class BuildingCollider {
     return out
   }
 
+  /** The nearest building with an address within `withinM` of the point, and how far (for click info off a building). */
+  nearestAddressed(lon: number, lat: number, withinM: number): { building: Building; distanceM: number } | null {
+    const padLat = withinM / M_PER_DEG_LAT
+    const padLon = withinM / mPerDegLon(lat)
+    let best: { building: Building; distanceM: number } | null = null
+    for (const t of this.tiles.values()) {
+      if (t === 'loading') continue
+      for (const b of t) {
+        if (!b.address) continue
+        const [w, s, e, n] = b.bbox
+        if (lon < w - padLon || lon > e + padLon || lat < s - padLat || lat > n + padLat) continue
+        const distanceM = footprintContains(b, lon, lat) ? 0 : distanceToRingM(lon, lat, b.outer)
+        if (distanceM <= withinM && (!best || distanceM < best.distanceM)) best = { building: b, distanceM }
+      }
+    }
+    return best
+  }
+
   check(lon: number, lat: number, altAmslM: number, options?: CheckOptions): CollisionCheck {
     const all = function* (tiles: Map<string, Building[] | 'loading'>) {
       for (const t of tiles.values()) if (t !== 'loading') yield* t

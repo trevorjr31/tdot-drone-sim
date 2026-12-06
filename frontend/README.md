@@ -190,8 +190,17 @@ browser), the **Drone** options (flight readouts, flight trail) and the **Geofen
 details. The City 3D Massing data is never drawn: it runs in the
 background for building collisions, the HUD's building distance, and click info.
 
-Clicking works at any zoom: on a building you get its name (or address) as the title,
-its addresses, neighbourhood, ward and heights from the City footprint under the click; anywhere else you get the neighbourhood.
+What a click shows depends on how far out the camera is (from the drone it chases):
+
+- **Close in** (under 60 m, e.g. the starting chase view): nothing, so clicks while flying
+  don't open cards.
+- **Mid zoom** (up to 1.5 km): the address. On a building, its name (or address) as the
+  title, its addresses, neighbourhood, ward and heights from the City footprint under the
+  click; off one, the nearest address within 40 m ("Near …"), else the neighbourhood.
+- **Far out**: the neighbourhood, even on a building.
+
+The neighbourhood comes from the City's outlines, so it works with the Neighbourhoods
+layer hidden too. Picking a point for a mission stop or a drone's home works at any zoom.
 Buildings are matched by footprint only, because from far away the clicked 3D position
 is too imprecise vertically to tell a roof from the ground.
 
