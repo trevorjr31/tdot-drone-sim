@@ -536,6 +536,12 @@ Keyboard flying uses PX4's offboard mode: the bridge streams the latest velocity
 input (e.g. the tab was closed). Only non-zero input takes control, so the zeros sent
 on key release can't override a command sent meanwhile.
 
+## Production
+
+The app runs on a VPS behind Caddy (HTTPS), deployed from `main` by GitHub Actions
+(`.github/workflows/deploy.yml`), which won't restart the drones while one is flying. Server
+setup, secrets, keys, backups and restoring: [deploy/README.md](deploy/README.md).
+
 ## CI
 
 GitHub Actions ([.github/workflows](.github/workflows)):

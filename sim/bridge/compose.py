@@ -16,6 +16,8 @@ off: the status says "ai": false and the app hides the box.
 import json
 import logging
 import os
+import time
+from collections import deque
 
 log = logging.getLogger("bridge")
 
@@ -37,6 +39,31 @@ DIRECTIONS = [
     "forward", "back", "left", "right",
 ]
 UNITS = ["m", "km", "blocks"]
+
+# Each request costs money: at most this many per pilot per hour (COMPOSE_PER_HOUR; 0: no limit).
+PER_HOUR = int(os.environ.get("COMPOSE_PER_HOUR", "30"))
+
+
+class RateLimit:
+    """At most `limit` uses per key in a sliding `window_s` (limit 0: unlimited)."""
+
+    def __init__(self, limit: int, window_s: float = 3600.0) -> None:
+        self.limit = limit
+        self.window_s = window_s
+        self.used: dict[str, deque[float]] = {}
+
+    def take(self, key: str, now: float | None = None) -> None:
+        """Count one use, or raise ValueError saying when the next one is allowed."""
+        if self.limit <= 0:
+            return
+        now = time.monotonic() if now is None else now
+        q = self.used.setdefault(key, deque())
+        while q and now - q[0] >= self.window_s:
+            q.popleft()
+        if len(q) >= self.limit:
+            wait_min = max(1, round((self.window_s - (now - q[0])) / 60))
+            raise ValueError(f"That's {self.limit} missions in words this hour: try again in {wait_min} min, or plan this one by hand")
+        q.append(now)
 
 
 def _nullable(schema: dict) -> dict:

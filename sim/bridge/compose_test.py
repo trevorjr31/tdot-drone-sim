@@ -133,5 +133,22 @@ class ComposeTest(unittest.TestCase):
         self.assertFalse(one["additionalProperties"])
 
 
+
+class RateLimitTest(unittest.TestCase):
+    def test_a_sliding_hour_per_pilot(self):
+        limit = compose.RateLimit(2, 3600)
+        limit.take("ann", 0)
+        limit.take("ann", 10)
+        with self.assertRaisesRegex(ValueError, "2 missions in words this hour: try again in 60 min"):
+            limit.take("ann", 20)
+        limit.take("bob", 20)  # each pilot their own
+        limit.take("ann", 3601)  # the first has dropped out of the hour
+
+    def test_no_limit(self):
+        limit = compose.RateLimit(0)
+        for t in range(100):
+            limit.take("ann", t)
+
+
 if __name__ == "__main__":
     unittest.main()

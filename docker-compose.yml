@@ -89,4 +89,7 @@ services:
       # Routes described in words (Claude). Off unless set: export ANTHROPIC_API_KEY before
       # `docker compose up`, or put it in a .env file next to this one (git-ignored).
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      # Map keys for the app, given out only with a login (CESIUM_ION_TOKEN, GOOGLE_MAPS_API_KEY in .env).
+      CESIUM_ION_TOKEN: "${CESIUM_ION_TOKEN:-}"
+      GOOGLE_MAPS_API_KEY: "${GOOGLE_MAPS_API_KEY:-}"
     restart: unless-stopped

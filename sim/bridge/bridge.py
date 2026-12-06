@@ -10,7 +10,8 @@ accepts nothing else.
   client → server  {"type": "login", "username": str, "password": str}
                    {"type": "resume", "token": str}    (log back in with a saved session)
                    {"type": "logout"}                  (ends the session, closes the socket)
-  server → client  {"type": "auth", "ok": true, "user": {"name", "role", "expiresAt"}, "token"?: str}  (token: on login)
+  server → client  {"type": "auth", "ok": true, "user": {"name", "role", "expiresAt"}, "token"?: str,  (token: on login)
+                    "mapKeys": {"cesiumIonToken": str, "googleMapsApiKey": str}}  (see "Map keys")
                    {"type": "auth", "ok": false, "error": str}
 
 Once logged in (drone messages carry "droneId", see "Drones" below):
@@ -160,9 +161,22 @@ gets the status and drone state but every command and keyboard message is refuse
 there (users.py remove / passwd / logout end it: the socket closes with AUTH_CLOSE_CODE) and
 picks up role changes.
 
+Health: plain HTTP GET /healthz on the WebSocket port answers {"ok", "busy", "flying": [names],
+"px4": {name: connected}, "nextScheduleS"}: busy while any drone that's on is in the air or
+flying (or waiting to fly) a mission. The deploy (deploy/remote-deploy.sh) asks it before
+restarting anything; in production only localhost reaches it (Caddy forwards just /ws).
+
+Map keys: the browser needs a Cesium ion token and a Google Map Tiles key to draw the city
+(CESIUM_ION_TOKEN, GOOGLE_MAPS_API_KEY). They aren't built into the app: the bridge hands them
+over with a good login, so only logged-in users get them ("" when not set).
+
+Origins: with ALLOWED_ORIGINS set, a browser page from anywhere else can't open the
+WebSocket (clients sending no Origin, like the smoke tests, still can).
+
 Routes in words: "composeRoute" asks Claude to turn the pilot's text into a step list
 (compose.py); the app looks up the places and builds the route. It works without PX4,
-and only when the bridge has an ANTHROPIC_API_KEY (the status's "ai" says whether).
+and only when the bridge has an ANTHROPIC_API_KEY (the status's "ai" says whether). Each
+pilot may ask COMPOSE_PER_HOUR times an hour (default 30), since every request costs money.
 
 Battery: PX4's simulated battery drains at a set rate while armed (SIM_BAT_DRAIN, the
 seconds from full to empty) and refills on disarm. By default it stops at 50%, so the
@@ -179,6 +193,7 @@ import logging
 import math
 import os
 import time
+from http import HTTPStatus
 
 from websockets.asyncio.server import ServerConnection, broadcast, serve
 from websockets.exceptions import ConnectionClosed
@@ -207,6 +222,17 @@ SCHEDULE_CHECK_S = 5.0  # how often due schedules are looked for
 PART_LETTERS = "ABC"  # a multi-drone mission's parts
 WS_HOST = os.environ.get("WS_HOST", "0.0.0.0")
 WS_PORT = int(os.environ.get("WS_PORT", "8765"))
+# Pages allowed to connect (the Origin a browser sends), comma-separated, e.g.
+# "https://drone.example.com"; unset: any (development). Clients that send no Origin (the
+# smoke tests, scripts) are let through either way: only browsers send one, and the check is
+# there so another website can't use a visitor's browser to talk to the bridge.
+ALLOWED_ORIGINS = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()]
+# Plain HTTP on the WebSocket port: GET /healthz (see "Health" in the docstring).
+HEALTH_PATH = "/healthz"
+MAP_KEYS = {
+    "cesiumIonToken": os.environ.get("CESIUM_ION_TOKEN", "").strip(),
+    "googleMapsApiKey": os.environ.get("GOOGLE_MAPS_API_KEY", "").strip(),
+}
 # Sim config (see module docstring): name → (type, min, max, default) for numbers,
 # (bool, default) or (tuple of choices, default). The app mirrors this in src/drone/simConfig.ts.
 CONFIG_FILE = os.environ.get("CONFIG_FILE", "/config/sim-config.json")
@@ -319,6 +345,7 @@ class Bridge:
         self.clients: set[ServerConnection] = set()
         self.sessions: dict[ServerConnection, dict] = {}
         self.store = store.Store()
+        self.compose_limit = compose.RateLimit(compose.PER_HOUR)
         if n := self.store.interrupt_open_runs():
             log.info("History: %d route(s) left open by the last run of the bridge, marked interrupted", n)
         # Wrong passwords per user name: (count, time of the last one).
@@ -435,7 +462,7 @@ class Bridge:
             user = self.store.session_user(msg.get("token"), extend=True)
             if not user:
                 raise ValueError("Your login has expired: log in again")
-            return {"type": "auth", "ok": True, "user": user}, msg["token"]
+            return {"type": "auth", "ok": True, "user": user, "mapKeys": MAP_KEYS}, msg["token"]
         name = str(msg.get("username") or "").strip().lower()
         password = msg.get("password")
         if not name or not isinstance(password, str) or not password:
@@ -451,7 +478,7 @@ class Bridge:
         self.login_fails.pop(name, None)
         token, user = self.store.start_session(name)
         log.info("Login: %s (%s)", user["name"], user["role"])
-        return {"type": "auth", "ok": True, "user": user, "token": token}, token
+        return {"type": "auth", "ok": True, "user": user, "token": token, "mapKeys": MAP_KEYS}, token
 
     async def authenticate(self, ws: ServerConnection) -> bool:
         """Waits for a good login or resume; False if the connection closed or ran out of time."""
@@ -931,7 +958,8 @@ class Bridge:
                 await self.update_config(msg.get("config"))
                 log.info("Sim config changed: %s", ", ".join(sorted(msg["config"])))
             elif action == "composeRoute":
-                # Planning, not flying: works without PX4 or a drone.
+                # Planning, not flying: works without PX4 or a drone. Each request costs money.
+                self.compose_limit.take(self.sessions[ws]["user"]["name"])
                 try:
                     reply["plan"] = await compose.compose_route(self.ai, msg.get("text"), msg.get("context"))
                 except compose.ComposeError:
@@ -971,12 +999,47 @@ class Bridge:
             pass
 
 
+    def health(self) -> dict:
+        """For the deploy and uptime checks (GET /healthz): up, and whether a restart now would hurt."""
+        flying = [
+            d.name
+            for d in self.drones.values()
+            if d.id in self.enabled and (d.s["inAir"] or (d.route and d.route["state"] in (*ROUTE_ACTIVE, "waiting")))
+        ]
+        upcoming = [s["nextAt"] for s in self.store.schedules() if s["enabled"] and s["nextAt"] is not None]
+        next_s = round(min(upcoming) / 1000 - time.time()) if upcoming else None
+        return {
+            "ok": True,
+            "busy": bool(flying),
+            "flying": flying,
+            "px4": {d.name: d.px4_connected for d in self.drones.values() if d.id in self.enabled},
+            "nextScheduleS": next_s,
+        }
+
+
+def process_request(bridge: "Bridge"):
+    """Answers GET /healthz as plain HTTP; anything else goes on to the WebSocket handshake."""
+
+    def handle(connection: ServerConnection, request):
+        if request.path.split("?")[0] == HEALTH_PATH:
+            response = connection.respond(HTTPStatus.OK, json.dumps(bridge.health()) + "\n")
+            del response.headers["Content-Type"]
+            response.headers["Content-Type"] = "application/json"
+            return response
+        return None
+
+    return handle
+
+
 async def main() -> None:
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
     bridge = Bridge(parse_drones(DRONES))
     if bridge.store.user_count() == 0:
         log.warning("No users yet, so nobody can log in. Add one: docker compose exec bridge python users.py add NAME")
-    async with serve(bridge.handle_client, WS_HOST, WS_PORT):
+    origins = [*ALLOWED_ORIGINS, None] if ALLOWED_ORIGINS else None
+    if origins:
+        log.info("Accepting browsers from %s", ", ".join(ALLOWED_ORIGINS))
+    async with serve(bridge.handle_client, WS_HOST, WS_PORT, origins=origins, process_request=process_request(bridge)):
         log.info("WebSocket listening on ws://%s:%d", WS_HOST, WS_PORT)
         asyncio.create_task(bridge.watch_sessions())
         asyncio.create_task(bridge.watch_traffic())

@@ -21,7 +21,7 @@ import { installBuildingPicking } from '../layers/buildingPicking'
 import { installInfoBoxCollapse } from '../layers/infoBoxCollapse'
 import type { LayerId, LayerStatus, LayerVisibility } from '../layers/layerState'
 import { createBoundaryLayer, createNeighbourhoodsLayer } from '../layers/torontoLayers'
-import { config, TORONTO_HOME } from '../config'
+import { TORONTO_HOME, type MapKeys } from '../config'
 import type { MapApi } from '../places/types'
 
 export type TilesStatus =
@@ -32,6 +32,8 @@ export type TilesStatus =
 export type TilesSource = 'google' | 'ion'
 
 type Props = {
+  /** Cesium ion and Google keys (from the bridge, after logging in). Read once, when the viewer is made. */
+  mapKeys: MapKeys
   visibility: LayerVisibility
   onTilesStatus?: (status: TilesStatus) => void
   onLayerStatus?: (layer: LayerId, status: LayerStatus, message?: string) => void
@@ -59,6 +61,7 @@ function applyVisibility(h: LayerHandles, v: LayerVisibility) {
 }
 
 export function CesiumViewer({
+  mapKeys,
   visibility,
   onTilesStatus,
   onLayerStatus,
@@ -82,6 +85,7 @@ export function CesiumViewer({
   droneSourcesRef.current = droneSources
   const activeDroneRef = useRef(activeDroneId)
   activeDroneRef.current = activeDroneId
+  const mapKeysRef = useRef(mapKeys)
   const onDroneViewsRef = useRef(onDroneViews)
   onDroneViewsRef.current = onDroneViews
   const droneViews = useRef<{ id: number; view: DroneView }[]>([])
@@ -100,9 +104,10 @@ export function CesiumViewer({
     const layerStatus = (id: LayerId, s: LayerStatus, err?: unknown) =>
       onLayerStatusRef.current?.(id, s, err === undefined ? undefined : err instanceof Error ? err.message : String(err))
 
-    const hasIon = Boolean(config.cesiumIonToken)
-    const hasGoogleKey = Boolean(config.googleMapsApiKey)
-    if (hasIon) Ion.defaultAccessToken = config.cesiumIonToken
+    const keys = mapKeysRef.current
+    const hasIon = Boolean(keys.cesiumIonToken)
+    const hasGoogleKey = Boolean(keys.googleMapsApiKey)
+    if (hasIon) Ion.defaultAccessToken = keys.cesiumIonToken
 
     const viewer = new Viewer(containerRef.current, {
       // Fallback globe imagery, shown only if the photorealistic tiles fail to load.
@@ -170,7 +175,7 @@ export function CesiumViewer({
     } else {
       report({ state: 'loading', source })
       // With a Google key, tiles stream straight from Google; otherwise from Cesium ion.
-      loadPhotorealisticTiles(hasGoogleKey ? config.googleMapsApiKey : undefined)
+      loadPhotorealisticTiles(hasGoogleKey ? keys.googleMapsApiKey : undefined)
         .then((tileset) => {
           if (viewer.isDestroyed()) {
             tileset.destroy()

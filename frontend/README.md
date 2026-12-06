@@ -18,6 +18,11 @@ npm run dev                  # http://localhost:5173
 | `VITE_CESIUM_ION_TOKEN` | Cesium imagery/terrain, and Google Photorealistic 3D Tiles via ion |
 | `VITE_GOOGLE_MAPS_API_KEY` | Optional. Streams Google 3D Tiles directly from Google instead of ion |
 
+The map isn't drawn until you log in to the bridge: the bridge hands the browser its keys
+(`CESIUM_ION_TOKEN`, `GOOGLE_MAPS_API_KEY` in the repo's `.env`) with the login, so a
+production build has no keys in it. The `VITE_` keys above are a dev-server fallback for when
+the bridge has none; `npm run build` leaves them out.
+
 ## City of Toronto data
 
 The City's open data API doesn't allow browser requests (no CORS), so

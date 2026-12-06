@@ -7,9 +7,12 @@ on:
   pull_request:
     paths: ['frontend/**', '.github/workflows/frontend.yml']
   workflow_dispatch:
+  # The deploy runs these checks first (deploy.yml).
+  workflow_call:
 
 concurrency:
-  group: frontend-${{ github.ref }}
+  # github.workflow is the caller's when deploy.yml runs these, so the two don't cancel each other.
+  group: frontend-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

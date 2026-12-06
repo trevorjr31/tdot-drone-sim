@@ -1,0 +1,162 @@
+name: Deploy
+
+# Puts main live on the VPS: checks, builds the bridge and PX4 images (pushed to GitHub's
+# container registry), builds the app with the City data, then copies it over SSH and runs
+# deploy/remote-deploy.sh there, which won't restart anything while a drone is flying.
+# Setup (server, secrets, variables): deploy/README.md.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Deploy even with a drone flying or a schedule due (drops the flight)
+        type: boolean
+        default: false
+
+# One deploy at a time, and never cancel one halfway.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Frontend checks
+    uses: ./.github/workflows/frontend.yml
+
+  bridge:
+    name: Bridge unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: sim/bridge
+          tags: tdot/px4-bridge:test
+          load: true
+          cache-from: type=gha,scope=px4-bridge
+      - run: docker run --rm --entrypoint python tdot/px4-bridge:test -m unittest compose_test plans_test route_test schedule_test store_test traffic_test
+
+  images:
+    name: Build and push images
+    needs: [frontend, bridge]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      prefix: ${{ steps.names.outputs.prefix }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # The PX4 build stage is ~6 GB (cached after the first run, shared with sim.yml).
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          docker system prune -af > /dev/null || true
+
+      - name: Image names
+        id: names
+        run: echo "prefix=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # OVH VPSs are x86-64.
+      - name: Bridge image
+        uses: docker/build-push-action@v7
+        with:
+          context: sim/bridge
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.names.outputs.prefix }}/tdot-bridge:${{ github.sha }}
+          cache-from: type=gha,scope=px4-bridge
+          cache-to: type=gha,scope=px4-bridge,mode=max,ignore-error=true
+
+      - name: PX4 image
+        uses: docker/build-push-action@v7
+        with:
+          context: sim/px4
+          build-args: PX4_VERSION=v1.16.2
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.names.outputs.prefix }}/tdot-px4-sitl:${{ github.sha }}
+          cache-from: type=gha,scope=px4-sitl
+          cache-to: type=gha,scope=px4-sitl,mode=max,ignore-error=true
+
+  deploy:
+    name: Deploy to the VPS
+    needs: [images]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Holds the secrets below; add required reviewers to it in the repo settings to approve each deploy.
+    environment:
+      name: production
+      url: https://${{ vars.DOMAIN }}
+    env:
+      DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/srv/tdot' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: frontend/.nvmrc
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci
+        working-directory: frontend
+
+      # The City data (~150 MB) only changes when the script that makes it does.
+      - name: City data (cached)
+        id: city
+        uses: actions/cache@v5
+        with:
+          path: frontend/public/data
+          key: city-data-${{ hashFiles('frontend/scripts/**') }}
+
+      - name: Prepare City data
+        if: steps.city.outputs.cache-hit != 'true'
+        working-directory: frontend
+        run: npm run data
+
+      # No keys in the build: the map's keys live in the server's .env and the bridge hands
+      # them over after a login (deploy/README.md).
+      - name: Build the app
+        working-directory: frontend
+        env:
+          VITE_BRIDGE_URL: wss://${{ vars.DOMAIN }}/ws
+        run: npm run build
+
+      - name: SSH key
+        env:
+          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf 'Host vps\n  HostName %s\n  User %s\n  Port %s\n  IdentityFile ~/.ssh/deploy\n  IdentitiesOnly yes\n' \
+            "${{ secrets.VPS_HOST }}" "${{ vars.VPS_USER || 'deploy' }}" "${{ vars.VPS_PORT || '22' }}" > ~/.ssh/config
+
+      - name: Copy the app and deploy files
+        run: |
+          rsync -az --delete frontend/dist/ "vps:$DEPLOY_DIR/incoming/"
+          rsync -az deploy/compose.prod.yml "vps:$DEPLOY_DIR/docker-compose.yml"
+          rsync -az deploy/Caddyfile deploy/remote-deploy.sh deploy/backup.sh "vps:$DEPLOY_DIR/"
+
+      - name: Go live
+        run: |
+          # shellcheck disable=SC2029  # expanded here on purpose: the values go to the server
+          ssh vps "FORCE=${{ inputs.force && '1' || '0' }} IMAGE_PREFIX=${{ needs.images.outputs.prefix }} $DEPLOY_DIR/remote-deploy.sh ${{ github.sha }}"

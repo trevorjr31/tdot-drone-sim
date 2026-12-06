@@ -1,3 +1,4 @@
+import { devMapKeys, type MapKeys } from '../config'
 import type { VelocityCommand } from './keyboardFlight'
 import { parseComposePlan, type ComposePlan } from './routeCompose'
 import {
@@ -226,7 +227,7 @@ type ServerMessage =
   | { type: 'state'; droneId: number; state: DroneState }
   | { type: 'ack'; id: string; ok: boolean; error: string | null; plan?: unknown; traffic?: unknown }
   | { type: 'notice'; level: string; message: string; droneId?: number }
-  | { type: 'auth'; ok: boolean; user?: unknown; token?: string; error?: string }
+  | { type: 'auth'; ok: boolean; user?: unknown; token?: string; error?: string; mapKeys?: unknown }
 
 /** Where the session token is kept (localStorage). */
 export const SESSION_KEY = 'tdot.session'
@@ -254,6 +255,19 @@ export type ComposeContext = {
 export const DEFAULT_BRIDGE_URL = import.meta.env.VITE_BRIDGE_URL?.trim() || 'ws://localhost:8765'
 
 /** Parses a bridge message, rejecting anything that isn't one of the known shapes. */
+/**
+ * The map keys in a login reply. Where the bridge has none (an older bridge, or not set on
+ * it), the dev server's own keys (devMapKeys) stand in.
+ */
+export function parseMapKeys(v: unknown): MapKeys {
+  const o = v && typeof v === 'object' ? (v as Record<string, unknown>) : {}
+  const str = (x: unknown) => (typeof x === 'string' ? x.trim() : '')
+  return {
+    cesiumIonToken: str(o.cesiumIonToken) || devMapKeys.cesiumIonToken,
+    googleMapsApiKey: str(o.googleMapsApiKey) || devMapKeys.googleMapsApiKey,
+  }
+}
+
 export function parseServerMessage(raw: string): ServerMessage | null {
   let msg: unknown
   try {
@@ -316,12 +330,14 @@ export class BridgeConnection {
   private _ai = false
   private _drones: DroneInfo[] = []
   private _user: BridgeUser | null = null
+  private _mapKeys: MapKeys | null = null
   private readonly links = new Map<number, DroneLink>()
   readonly statusListeners = new Listeners<BridgeStatus>()
   private readonly configListeners = new Listeners<SimConfig | null>()
   private readonly droneListeners = new Listeners<DroneInfo[]>()
   readonly userListeners = new Listeners<BridgeUser | null>()
   readonly aiListeners = new Listeners<boolean>()
+  readonly mapKeyListeners = new Listeners<MapKeys | null>()
   private readonly pending = new Map<string, { resolve: (ack: Record<string, unknown>) => void; reject: (e: Error) => void; timer: number }>()
   /** A login form submission waiting for the bridge's answer. */
   private loginWait: { resolve: () => void; reject: (e: Error) => void } | null = null
@@ -383,6 +399,18 @@ export class BridgeConnection {
 
   onUser(listener: (u: BridgeUser | null) => void) {
     return this.userListeners.add(listener)
+  }
+
+  /**
+   * The map's keys, from the first good login (null until then). They stay for as long as the
+   * page is open: the map already drawn with them stays up behind the login form.
+   */
+  get mapKeys() {
+    return this._mapKeys
+  }
+
+  onMapKeys(listener: (k: MapKeys | null) => void) {
+    return this.mapKeyListeners.add(listener)
   }
 
   /** Logs in; rejects with the bridge's reason (wrong password, locked, …). */
@@ -593,6 +621,10 @@ export class BridgeConnection {
       if (user) {
         if (msg.token) saveToken(msg.token)
         this.resuming = false
+        if (!this._mapKeys) {
+          this._mapKeys = parseMapKeys(msg.mapKeys)
+          this.mapKeyListeners.emit(this._mapKeys)
+        }
         this.setUser(user)
         this.loginWait?.resolve()
         this.loginWait = null

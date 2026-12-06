@@ -122,6 +122,27 @@ describe('Px4BridgeSource login', () => {
     expect(source.drones.map((d) => d.name)).toEqual(['Drone 1', 'Drone 2', 'Drone 3'])
   })
 
+  it('gets the map keys only with a good login, and keeps them', async () => {
+    const seen: unknown[] = []
+    source.onMapKeys((k) => seen.push(k))
+    source.connect()
+    FakeSocket.last.open()
+    expect(source.mapKeys).toBeNull()
+    const keys = { cesiumIonToken: 'ion-tok', googleMapsApiKey: 'goog-key' }
+    const done = source.login('ann', 'password1')
+    FakeSocket.last.reply({ type: 'auth', ok: false, error: 'Wrong user name or password', mapKeys: keys })
+    await expect(done).rejects.toThrow()
+    expect(source.mapKeys).toBeNull()
+    const again = source.login('ann', 'password1')
+    FakeSocket.last.reply({ type: 'auth', ok: true, user: pilot, token: 'tok', mapKeys: keys })
+    await again
+    expect(source.mapKeys).toEqual(keys)
+    // A later auth (a role change) doesn't swap the keys under the map.
+    FakeSocket.last.reply({ type: 'auth', ok: true, user: { ...pilot, role: 'viewer' } })
+    expect(source.mapKeys).toEqual(keys)
+    expect(seen).toEqual([keys])
+  })
+
   it('rejects a wrong password with the bridge\'s reason', async () => {
     source.connect()
     FakeSocket.last.open()

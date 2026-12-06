@@ -1,0 +1,42 @@
+# HTTPS for the app (Caddy gets and renews the Let's Encrypt certificate itself), its files,
+# and the bridge's WebSocket at /ws. DOMAIN comes from /srv/tdot/.env (e.g. drone.example.com).
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	# The bridge. Only /ws goes through: its plain-HTTP /healthz stays local.
+	handle /ws* {
+		reverse_proxy 127.0.0.1:8765
+	}
+
+	handle {
+		root * /srv/www
+		# Hashed build files never change; the page and the City data might.
+		@hashed path /assets/*
+		header @hashed Cache-Control "public, max-age=31536000, immutable"
+		@data path /data/*
+		header @data Cache-Control "public, max-age=86400"
+		header /index.html Cache-Control "no-cache"
+		try_files {path} /index.html
+		file_server
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+		# What the page may load: itself; Cesium ion (tiles, geocoding, its Bing base map), Google's
+		# 3D tiles and OpenStreetMap tiles; the bridge over wss. Cesium needs WebAssembly, blob: workers and
+		# inline styles, and 'unsafe-eval' for Knockout, which its widgets (the info box) use to
+		# compile their bindings; its info box is a same-origin frame. Scripts still only come from here.
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' wss://{$DOMAIN} https://*.cesium.com https://*.googleapis.com https://*.gstatic.com https://*.virtualearth.net https://tile.openstreetmap.org data: blob:; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+		-Server
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

@@ -1,0 +1,112 @@
+# Production: the same three simulated drones and bridge as ../docker-compose.yml, from images
+# CI built (no building on the server), plus Caddy for HTTPS and the app's files.
+# Lives on the server as /srv/tdot/docker-compose.yml, next to:
+#
+#   .env          DOMAIN, IMAGE_PREFIX, IMAGE_TAG, ANTHROPIC_API_KEY (chmod 600; see deploy/README.md)
+#   Caddyfile     from deploy/Caddyfile
+#   www/          the built app (frontend/dist), City data included (www/data/toronto)
+#   data/         the bridge's database, sim config and drone homes (back this up: backup.sh)
+#
+# Deploys go through remote-deploy.sh, which checks no drone is flying first.
+
+name: tdot
+
+x-logging: &logging
+  # Docker keeps container output forever by default: cap it (5 × 10 MB per container).
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-px4: &px4
+  image: ${IMAGE_PREFIX:?set IMAGE_PREFIX in .env}/tdot-px4-sitl:${IMAGE_TAG:?set IMAGE_TAG in .env}
+  # PX4 only sends MAVLink to localhost, so it shares the bridge's network; nothing of PX4's
+  # is reachable from outside.
+  network_mode: "service:bridge"
+  depends_on:
+    - bridge
+  stdin_open: true
+  tty: true
+  # Also how Reset works: PX4 exits, Docker starts it again at home.
+  restart: unless-stopped
+  # A home picked in the app ("Add a drone"): see ../docker-compose.yml.
+  volumes:
+    - ./data:/config:ro
+  logging: *logging
+
+services:
+  px4-1:
+    <<: *px4
+    container_name: tdot-px4-1
+    environment:
+      PX4_SIM_MODEL: sihsim_quadx
+      PX4_INSTANCE: "0"
+      PX4_HOME_LAT: "43.65255"
+      PX4_HOME_LON: "-79.38330"
+      PX4_HOME_ALT: "92"
+  px4-2:
+    <<: *px4
+    container_name: tdot-px4-2
+    environment:
+      PX4_SIM_MODEL: sihsim_quadx
+      PX4_INSTANCE: "1"
+      PX4_HOME_LAT: "43.65255"
+      PX4_HOME_LON: "-79.38305"
+      PX4_HOME_ALT: "92"
+  px4-3:
+    <<: *px4
+    container_name: tdot-px4-3
+    environment:
+      PX4_SIM_MODEL: sihsim_quadx
+      PX4_INSTANCE: "2"
+      PX4_HOME_LAT: "43.65255"
+      PX4_HOME_LON: "-79.38355"
+      PX4_HOME_ALT: "92"
+
+  bridge:
+    image: ${IMAGE_PREFIX}/tdot-bridge:${IMAGE_TAG}
+    container_name: tdot-bridge
+    # Localhost only: Caddy forwards wss://DOMAIN/ws here. Docker's published ports skip the
+    # firewall, so never publish this on 0.0.0.0.
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - ./www/data/toronto:/data:ro
+      - ./data:/config
+    environment:
+      DRONES: "1:Drone 1:udpin://0.0.0.0:14540,2:Drone 2:udpin://0.0.0.0:14541,3:Drone 3:udpin://0.0.0.0:14542"
+      FENCE_FILE: /data/boundary-fence.geojson
+      FENCE_CEILING_M: "120"
+      CONFIG_FILE: /config/sim-config.json
+      WS_PORT: "8765"
+      STATE_RATE_HZ: "20"
+      # Only the app's own pages may open the WebSocket.
+      ALLOWED_ORIGINS: "https://${DOMAIN:?set DOMAIN in .env}"
+      # Missions in words (Claude): off when empty. Each pilot gets COMPOSE_PER_HOUR an hour.
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      COMPOSE_PER_HOUR: "${COMPOSE_PER_HOUR:-30}"
+      # Map keys for the app, given out only with a login (CESIUM_ION_TOKEN, GOOGLE_MAPS_API_KEY in .env).
+      CESIUM_ION_TOKEN: "${CESIUM_ION_TOKEN:-}"
+      GOOGLE_MAPS_API_KEY: "${GOOGLE_MAPS_API_KEY:-}"
+    restart: unless-stopped
+    logging: *logging
+
+  caddy:
+    image: caddy:2
+    container_name: tdot-caddy
+    # On the host's network: it listens on 80/443 and reaches the bridge on 127.0.0.1:8765.
+    network_mode: host
+    environment:
+      DOMAIN: "${DOMAIN}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./www:/srv/www:ro
+      # Its certificates (Let's Encrypt), kept over restarts.
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+    logging: *logging
+
+volumes:
+  caddy-data:
+  caddy-config:

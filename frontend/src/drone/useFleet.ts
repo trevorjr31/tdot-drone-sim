@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import type { MapKeys } from '../config'
 import { BridgeConnection, type BridgeStatus, type BridgeUser, type DroneHome, type DroneInfo } from './px4Bridge'
 
 /** The app has a drone slot (useDrone) for each of drones 1 to MAX_DRONES. */
@@ -15,11 +16,13 @@ export function useFleet() {
   const links = useMemo(() => Array.from({ length: MAX_DRONES }, (_, i) => connection.drone(i + 1)), [connection])
   const [status, setStatus] = useState<BridgeStatus>(connection.status)
   const [user, setUser] = useState<BridgeUser | null>(connection.user)
+  const [mapKeys, setMapKeys] = useState<MapKeys | null>(connection.mapKeys)
   const [known, setKnown] = useState<DroneInfo[]>(connection.drones)
   const [selected, setSelected] = useState(loadSelected)
 
   useEffect(() => connection.onStatus(setStatus), [connection])
   useEffect(() => connection.onUser(setUser), [connection])
+  useEffect(() => connection.onMapKeys(setMapKeys), [connection])
   useEffect(() => connection.onDrones(setKnown), [connection])
   // Connect (and keep reconnecting) for as long as the app is open.
   useEffect(() => {
@@ -58,6 +61,8 @@ export function useFleet() {
     auth: {
       status,
       user,
+      /** The map's keys: null until the first login (the map isn't drawn before then). */
+      mapKeys,
       login: (name: string, password: string) => connection.login(name, password),
       logout: () => connection.logout(),
     },

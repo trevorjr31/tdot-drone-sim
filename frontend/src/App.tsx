@@ -292,15 +292,19 @@ function App() {
 
   return (
     <>
-      <CesiumViewer
-        visibility={visibility}
-        onTilesStatus={setTilesStatus}
-        onLayerStatus={onLayerStatus}
-        onMapReady={setMapApi}
-        droneSources={links}
-        activeDroneId={selectedId}
-        onDroneViews={setDroneViews}
-      />
+      {/* The map, and the keys it needs, only come once logged in. */}
+      {fleet.auth.mapKeys && (
+        <CesiumViewer
+          mapKeys={fleet.auth.mapKeys}
+          visibility={visibility}
+          onTilesStatus={setTilesStatus}
+          onLayerStatus={onLayerStatus}
+          onMapReady={setMapApi}
+          droneSources={links}
+          activeDroneId={selectedId}
+          onDroneViews={setDroneViews}
+        />
+      )}
       <aside className="sidebar">
         {(fleet.drones.length > 1 || (canFly && offDrones.length > 0)) && (
           <DronePicker
@@ -523,8 +527,8 @@ function App() {
           Couldn't load photorealistic 3D tiles{tilesStatus.source ? ` (via ${tilesStatus.source})` : ''}:{' '}
           {tilesStatus.message}
           <br />
-          Check <code>VITE_CESIUM_ION_TOKEN</code> / <code>VITE_GOOGLE_MAPS_API_KEY</code> in{' '}
-          <code>frontend/.env.local</code> and restart the dev server.
+          Check <code>CESIUM_ION_TOKEN</code> / <code>GOOGLE_MAPS_API_KEY</code> in the bridge's <code>.env</code> (or{' '}
+          <code>VITE_…</code> in <code>frontend/.env.local</code> for the dev server).
         </div>
       )}
       {dataError && <div className="banner banner-bottom">City of Toronto layers unavailable: {dataError}</div>}
