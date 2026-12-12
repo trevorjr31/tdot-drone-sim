@@ -1,4 +1,4 @@
 mavsdk-grpc>=4.0.5,<5
 websockets>=17.4,<18
 anthropic>=2.14,<3
-tzdata>=2025.2
+tzdata>=2026.6
